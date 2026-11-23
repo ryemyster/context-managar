@@ -11,6 +11,8 @@ class ProviderConfig:
     name: str
     endpoint: str
     api_key: str = ""
+    # openai_compatible only: sent as `reasoning_effort` when non-empty.
+    reasoning_effort: str = ""
 
 
 @dataclass(frozen=True)
@@ -48,6 +50,7 @@ def load_inference_config() -> InferenceConfig:
             name=generation_name,
             endpoint=generation_endpoint,
             api_key=os.getenv("INFERENCE_GENERATION_API_KEY") or "",
+            reasoning_effort=(os.getenv("INFERENCE_GENERATION_REASONING_EFFORT") or "").strip(),
         ),
         embedding=ProviderConfig(
             name=embedding_name,

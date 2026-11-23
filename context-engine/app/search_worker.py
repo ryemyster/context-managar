@@ -10,6 +10,33 @@ from . import config
 from .repo_reader import walk_repo, read_file, rel_path, safe_resolve
 
 
+_DEFINITION = re.compile(
+    r"^(\s*)(?:export\s+)?(?:default\s+)?(?:async\s+)?(?:def|class|function)\s+([A-Za-z_$][\w$]*)"
+    r"|^(\s*)(?:export\s+)?(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*(?:async\s*)?"
+    r"(?:\([^)]*\)|[A-Za-z_$][\w$]*)\s*=>"
+)
+
+
+def enclosing_definition(lines: list[str], index: int) -> tuple[str, int] | None:
+    """(name, 1-indexed line) of the def/class/function containing lines[index].
+
+    A search hit is often a comment or docstring; naming the function it sits
+    in lets the agent answer "which function" without another read. Uses
+    indentation, so it is a heuristic for Python and conventionally formatted JS/TS.
+    """
+    hit_indent = len(lines[index]) - len(lines[index].lstrip())
+    for i in range(index, -1, -1):
+        match = _DEFINITION.match(lines[i])
+        if not match:
+            continue
+        indent = len(match.group(1) if match.group(1) is not None else match.group(3) or "")
+        if i == index or indent < hit_indent:
+            return (match.group(2) or match.group(4), i + 1)
+        if indent == 0:
+            return None
+    return None
+
+
 def find_in_repo(
     query: str,
     base_path: str = ".",
@@ -31,40 +58,53 @@ def find_in_repo(
     base = safe_resolve(base_path) if base_path and base_path != "." else config.REPO_ROOT
     files = walk_repo(base)
 
-    matches: list[dict] = []
-
+    # Rank files by their best line: the number of distinct query terms on it,
+    # then how many terms the file contains anywhere. First-match-per-file in
+    # path order let a common term ("path") fill every slot before the file
+    # that matched the whole query was reached.
+    ranked: list[tuple[int, int, str, dict]] = []
     for f in files:
-        if len(matches) >= limit * 3:   # gather more than limit, deduplicate by file
-            break
         content = read_file(f)
         if not content:
             continue
+        lowered = content.lower()
+        file_terms = sum(1 for term in terms if term in lowered)
+        if not file_terms:
+            continue
 
         lines = content.splitlines()
+        # Up to three lines tied at the best score: the single best line hid
+        # its neighbours (REQUEST_TIMEOUT shown, RUN_TIMEOUT on the next line not).
+        best_score, best_lines = 0, []
         for i, line in enumerate(lines):
             ll = line.lower()
-            if any(term in ll for term in terms):
-                matches.append({
-                    "path":           rel_path(f),
-                    "line_no":        i + 1,
-                    "line":           line.rstrip(),
-                    "context_before": lines[max(0, i-2):i],
-                    "context_after":  lines[i+1:min(len(lines), i+3)],
-                })
-                if len(matches) >= limit * 5:
-                    break
+            score = sum(1 for term in terms if term in ll)
+            if score > best_score:
+                best_score, best_lines = score, [i]
+            elif score == best_score and score and len(best_lines) < 3:
+                best_lines.append(i)
+        if not best_lines:
+            continue
+        best_index = best_lines[0]
+        path = rel_path(f)
+        match = {
+            "path":           path,
+            "line_no":        best_index + 1,
+            "line":           lines[best_index].rstrip(),
+            "context_before": lines[max(0, best_index - 2):best_index],
+            "context_after":  lines[best_index + 1:min(len(lines), best_index + 3)],
+        }
+        enclosing = enclosing_definition(lines, best_index)
+        if enclosing:
+            match["symbol"], match["symbol_line"] = enclosing
+        if len(best_lines) > 1:
+            match["also"] = [
+                {"line_no": i + 1, "line": lines[i].rstrip()} for i in best_lines[1:]
+            ]
+        ranked.append((best_score, file_terms, path, match))
 
-    # Deduplicate by file, keep first match per file
-    seen_files: set[str] = set()
-    deduped: list[dict] = []
-    for m in matches:
-        if m["path"] not in seen_files:
-            seen_files.add(m["path"])
-            deduped.append(m)
-        if len(deduped) >= limit:
-            break
-
-    return deduped
+    ranked.sort(key=lambda item: (-item[0], -item[1], item[2]))
+    return [match for _, _, _, match in ranked[:limit]]
 
 
 def extract_imports(content: str) -> list[str]:

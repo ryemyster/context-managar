@@ -54,6 +54,27 @@ INFERENCE_EMBEDDING_MODEL=nomic-embed-text
 The provider may also expose `POST /embeddings`, but the recommended migration
 keeps embeddings on Ollama.
 
+Structured outputs used by the agent and the JSON endpoints:
+
+- Next-step selection sends a JSON Schema whose root is `anyOf` (one branch per
+  enabled tool). Ollama accepts it on both `/api/chat` and `/v1`. Servers that
+  reject a root `anyOf` make selection fail over to native tool calling, which
+  works but is slower. This has not been tested against OpenAI, OpenRouter, or vLLM.
+- `/summarize`, `/scan`, `/context`, and `/diff-summary` send an object schema
+  so the reply always parses.
+- The Ollama provider sends `think: false`. Through the OpenAI-compatible
+  provider, a thinking model can spend the whole output budget reasoning and
+  return empty content (seen with `ornith-1.5:9b` through Ollama's `/v1`). Set
+  `INFERENCE_GENERATION_REASONING_EFFORT=none` to send `reasoning_effort: "none"`,
+  which fixes it on Ollama's `/v1`. It is off by default because some servers
+  reject the field for models that do not reason.
+
+Agent prompts are sized to the context the model actually has. The Ollama
+provider reads the loaded context from `/api/ps`, because Ollama loads a smaller
+context than `num_ctx` requests when the larger one does not fit in memory. If
+the server still reports an overflow, the prompt is rebuilt smaller and retried
+once. `/health` shows `num_ctx` (requested) and `loaded_context`.
+
 The only implemented transports are Ollama and OpenAI-compatible HTTP. There
 are no native Anthropic or Gemini providers.
 

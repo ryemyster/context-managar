@@ -1,0 +1,843 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Context Engine Stats</title>
+<style>
+:root {
+  color-scheme: light;
+  --surface-0: #f4f4f2;
+  --surface-1: #fcfcfb;
+  --border: #e4e3df;
+  --grid: #ebeae6;
+  --text-primary: #0b0b0b;
+  --text-secondary: #52514e;
+  --text-muted: #7a7974;
+  --series-1: #2a78d6;
+  --series-2: #eb6834;
+  --series-3: #1baf7a;
+  --series-4: #eda100;
+  --series-5: #e87ba4;
+  --area-1: rgba(42, 120, 214, 0.10);
+  --good: #0ca30c;
+  --warning: #c98500;
+  --critical: #d03b3b;
+  --neutral: #8a8984;
+}
+@media (prefers-color-scheme: dark) {
+  :root:where(:not([data-theme="light"])) {
+    color-scheme: dark;
+    --surface-0: #111110;
+    --surface-1: #1a1a19;
+    --border: #2e2e2c;
+    --grid: #272725;
+    --text-primary: #f0efec;
+    --text-secondary: #c3c2b7;
+    --text-muted: #8f8e88;
+    --series-1: #3987e5;
+    --series-2: #d95926;
+    --series-3: #199e70;
+    --series-4: #c98500;
+    --series-5: #d55181;
+    --area-1: rgba(57, 135, 229, 0.12);
+    --good: #2fb12f;
+    --warning: #d99a1a;
+    --critical: #e66767;
+    --neutral: #7a7974;
+  }
+}
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --surface-0: #111110;
+  --surface-1: #1a1a19;
+  --border: #2e2e2c;
+  --grid: #272725;
+  --text-primary: #f0efec;
+  --text-secondary: #c3c2b7;
+  --text-muted: #8f8e88;
+  --series-1: #3987e5;
+  --series-2: #d95926;
+  --series-3: #199e70;
+  --series-4: #c98500;
+  --series-5: #d55181;
+  --area-1: rgba(57, 135, 229, 0.12);
+  --good: #2fb12f;
+  --warning: #d99a1a;
+  --critical: #e66767;
+  --neutral: #7a7974;
+}
+* { box-sizing: border-box; }
+html, body { margin: 0; }
+body {
+  background: var(--surface-0);
+  color: var(--text-primary);
+  font: 14px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, system-ui, sans-serif;
+  -webkit-font-smoothing: antialiased;
+}
+.wrap { max-width: 1280px; margin: 0 auto; padding: 20px 16px 48px; }
+header { display: flex; flex-wrap: wrap; align-items: center; gap: 12px 20px; margin-bottom: 16px; }
+h1 { font-size: 18px; font-weight: 600; margin: 0; letter-spacing: -0.01em; }
+.sub { color: var(--text-muted); font-size: 12px; }
+.spacer { flex: 1; }
+.controls { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+.seg { display: inline-flex; border: 1px solid var(--border); border-radius: 8px; overflow: hidden; background: var(--surface-1); }
+.seg button {
+  border: 0; background: transparent; color: var(--text-secondary); padding: 6px 11px; font: inherit; font-size: 13px; cursor: pointer;
+}
+.seg button + button { border-left: 1px solid var(--border); }
+.seg button[aria-pressed="true"] { color: var(--text-primary); font-weight: 600; background: var(--surface-0); }
+.btn {
+  border: 1px solid var(--border); background: var(--surface-1); color: var(--text-secondary);
+  border-radius: 8px; padding: 6px 10px; font: inherit; font-size: 13px; cursor: pointer;
+}
+.btn:focus-visible, .seg button:focus-visible { outline: 2px solid var(--series-1); outline-offset: 1px; }
+section { margin-top: 28px; }
+section > h2 {
+  font-size: 13px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.06em; color: var(--text-secondary);
+  margin: 0 0 4px;
+}
+section > p.note { margin: 0 0 12px; color: var(--text-muted); font-size: 12px; }
+.grid { display: grid; gap: 12px; grid-template-columns: repeat(12, 1fr); }
+.card {
+  background: var(--surface-1); border: 1px solid var(--border); border-radius: 12px; padding: 14px 16px;
+  grid-column: span 12; min-width: 0;
+}
+.span-3 { grid-column: span 3; } .span-4 { grid-column: span 4; } .span-6 { grid-column: span 6; } .span-8 { grid-column: span 8; }
+@media (max-width: 900px) { .span-3 { grid-column: span 6; } .span-4, .span-6, .span-8 { grid-column: span 12; } }
+@media (max-width: 520px) { .span-3 { grid-column: span 12; } }
+.card h3 { margin: 0 0 2px; font-size: 13px; font-weight: 600; }
+.card .desc { margin: 0 0 10px; font-size: 12px; color: var(--text-muted); }
+.tile .label { font-size: 12px; color: var(--text-secondary); }
+.tile .value { font-size: 26px; font-weight: 600; letter-spacing: -0.02em; margin-top: 2px; }
+.tile .meta { font-size: 12px; color: var(--text-muted); margin-top: 2px; }
+.hero .value { font-size: 48px; line-height: 1.05; }
+.status { display: inline-flex; align-items: center; gap: 6px; font-weight: 600; }
+.status svg { flex: none; }
+.comp-list { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 8px 16px; }
+.comp { display: flex; align-items: baseline; gap: 8px; padding: 6px 0; border-bottom: 1px solid var(--grid); min-width: 0; }
+.comp .name { font-weight: 500; }
+.comp .detail { color: var(--text-muted); font-size: 12px; margin-left: auto; text-align: right; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.chart { position: relative; width: 100%; }
+.chart svg { display: block; width: 100%; height: auto; overflow: visible; }
+.axis text { fill: var(--text-muted); font-size: 11px; font-variant-numeric: tabular-nums; }
+.gridline { stroke: var(--grid); stroke-width: 1; }
+.baseline { stroke: var(--border); stroke-width: 1; }
+.legend { display: flex; flex-wrap: wrap; gap: 4px 14px; margin: 0 0 8px; font-size: 12px; color: var(--text-secondary); }
+.legend span { display: inline-flex; align-items: center; gap: 6px; }
+.key-rect { width: 10px; height: 10px; border-radius: 2px; display: inline-block; }
+.key-line { width: 14px; height: 2px; border-radius: 1px; display: inline-block; }
+.tooltip {
+  position: absolute; pointer-events: none; z-index: 5; min-width: 140px; max-width: 260px;
+  background: var(--surface-1); border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px;
+  box-shadow: 0 4px 16px rgba(0,0,0,0.12); font-size: 12px; color: var(--text-secondary); display: none;
+}
+.tooltip .t-head { color: var(--text-muted); margin-bottom: 4px; }
+.tooltip .t-row { display: flex; align-items: center; gap: 8px; }
+.tooltip .t-row strong { color: var(--text-primary); font-variant-numeric: tabular-nums; }
+.tooltip .t-row .t-name { margin-left: auto; padding-left: 8px; }
+table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+th, td { text-align: left; padding: 6px 8px; border-bottom: 1px solid var(--grid); white-space: nowrap; }
+th { color: var(--text-muted); font-weight: 500; font-size: 12px; }
+td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
+tr.dim td { color: var(--text-muted); }
+.table-wrap { overflow-x: auto; }
+.empty { color: var(--text-muted); font-size: 12.5px; padding: 18px 0; text-align: center; }
+details.table-view { margin-top: 8px; }
+details.table-view summary { cursor: pointer; color: var(--text-muted); font-size: 12px; }
+.bar-row { display: grid; grid-template-columns: minmax(120px, 34%) 1fr 64px; gap: 8px; align-items: center; padding: 3px 0; }
+.bar-row .bl { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text-secondary); font-size: 12.5px; }
+.bar-row .bv { text-align: right; font-variant-numeric: tabular-nums; font-size: 12.5px; }
+.bar-track { height: 14px; position: relative; }
+.bar-fill { position: absolute; left: 0; top: 0; bottom: 0; background: var(--series-1); border-radius: 0 4px 4px 0; max-width: 100%; }
+.meter { height: 10px; border-radius: 5px; background: var(--grid); overflow: hidden; margin: 8px 0 4px; }
+.meter > div { height: 100%; border-radius: 5px; }
+.pill { display: inline-block; padding: 1px 8px; border-radius: 999px; font-size: 11.5px; border: 1px solid var(--border); color: var(--text-secondary); }
+.loading { opacity: 0.55; transition: opacity 0.2s; }
+footer { margin-top: 32px; color: var(--text-muted); font-size: 12px; }
+code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; }
+</style>
+</head>
+<body>
+<div class="wrap" id="app">
+  <header>
+    <div>
+      <h1>Context Engine Stats</h1>
+      <div class="sub" id="subtitle">Loading…</div>
+    </div>
+    <div class="spacer"></div>
+    <div class="controls">
+      <div class="seg" role="group" aria-label="Time range" id="ranges"></div>
+      <button class="btn" id="refresh" type="button">Refresh</button>
+      <button class="btn" id="theme" type="button" aria-label="Toggle theme">Theme</button>
+    </div>
+  </header>
+
+  <section id="sec-health">
+    <h2>Health</h2>
+    <p class="note" id="health-note"></p>
+    <div class="grid" id="health-tiles"></div>
+    <div class="grid" style="margin-top:12px">
+      <div class="card span-8">
+        <h3>Components</h3>
+        <p class="desc" id="components-desc">From the latest full <code>/health</code> probe.</p>
+        <div class="comp-list" id="components"></div>
+      </div>
+      <div class="card span-4">
+        <h3>Incidents and stuck runs</h3>
+        <p class="desc">Outages seen by the poller in this range; agent runs still <code>running</code> after 1 hour.</p>
+        <div id="incidents"></div>
+      </div>
+    </div>
+  </section>
+
+  <section id="sec-serve">
+    <h2>Time to serve</h2>
+    <p class="note" id="serve-note"></p>
+    <div class="grid">
+      <div class="card span-6">
+        <h3>MCP tool latency</h3>
+        <p class="desc">Median and p95 per bucket, all MCP tools combined.</p>
+        <div class="chart" id="chart-mcp-trend"></div>
+      </div>
+      <div class="card span-6">
+        <h3>Agent run duration</h3>
+        <p class="desc">Median and p95 from start to final status, from the artifact event log.</p>
+        <div class="chart" id="chart-run-trend"></div>
+      </div>
+      <div class="card">
+        <h3>Latency by operation</h3>
+        <p class="desc" id="latency-desc"></p>
+        <div class="table-wrap" id="latency-table"></div>
+      </div>
+    </div>
+  </section>
+
+  <section id="sec-sync">
+    <h2>Time to sync</h2>
+    <p class="note">Indexing and embedding latency today. Per-source sync lag appears once source connectors exist.</p>
+    <div class="grid">
+      <div class="card span-6">
+        <h3>Vector rows</h3>
+        <p class="desc">Rows in the vector table, sampled by the full health probe.</p>
+        <div class="chart" id="chart-vector-rows"></div>
+      </div>
+      <div class="card span-6">
+        <h3>Indexing and embedding</h3>
+        <p class="desc">Per-operation latency and failures in this range.</p>
+        <div class="table-wrap" id="sync-table"></div>
+      </div>
+    </div>
+  </section>
+
+  <section id="sec-usage">
+    <h2>Usage</h2>
+    <p class="note">From the artifact event log (all history).</p>
+    <div class="grid">
+      <div class="card span-8">
+        <h3>Calls over time</h3>
+        <p class="desc">Recorded tool calls per bucket; top four tools, the rest grouped as Other.</p>
+        <div class="chart" id="chart-usage"></div>
+      </div>
+      <div class="card span-4">
+        <h3>Top repos</h3>
+        <p class="desc">Repos named in request paths.</p>
+        <div id="top-repos"></div>
+      </div>
+      <div class="card span-6">
+        <h3>Calls by tool</h3>
+        <p class="desc">Total in this range.</p>
+        <div id="by-tool"></div>
+      </div>
+      <div class="card span-6">
+        <h3>Busiest hours</h3>
+        <p class="desc">Calls by local hour of day.</p>
+        <div class="chart" id="chart-hours"></div>
+      </div>
+    </div>
+  </section>
+
+  <section id="sec-impact">
+    <h2>Impact and quality</h2>
+    <p class="note">From agent-run and MCP records.</p>
+    <div class="grid" id="impact-tiles"></div>
+    <div class="grid" style="margin-top:12px">
+      <div class="card">
+        <h3>Agent run outcomes</h3>
+        <p class="desc">Verified passed post-run verification; unverified completed without it; partial hit an iteration or budget limit.</p>
+        <div class="chart" id="chart-outcomes"></div>
+      </div>
+    </div>
+  </section>
+
+  <section id="sec-storage">
+    <h2>Storage</h2>
+    <p class="note" id="storage-note"></p>
+    <div class="grid" id="storage-tiles"></div>
+  </section>
+
+  <footer id="footer"></footer>
+</div>
+
+<div class="tooltip" id="tooltip" role="status" aria-live="polite"></div>
+
+<script>
+(() => {
+  "use strict";
+
+  const RANGES = ["24h", "7d", "30d", "90d", "all"];
+  const REFRESH_MS = 30000;
+  const OUTCOMES = [
+    ["verified", "Verified", "--series-3"],
+    ["unverified", "Unverified", "--series-1"],
+    ["partial", "Partial", "--series-4"],
+    ["failed", "Failed", "--series-2"],
+    ["running", "Running", "--series-5"],
+  ];
+  const SERIES_VARS = ["--series-1", "--series-2", "--series-3", "--series-4", "--series-5"];
+  const COMPONENT_NAMES = {
+    ollama_generation: "Generation model",
+    ollama_reasoning: "Reasoning model",
+    ollama_embedding: "Embedding model",
+    supabase: "Supabase",
+    vector_store: "Vector store",
+    artifact_store: "Artifact store",
+    repo_root: "Repo root",
+  };
+
+  const state = { range: loadPref("range", "7d"), overview: null, series: null, inflight: false };
+  const $ = (id) => document.getElementById(id);
+  const tooltip = $("tooltip");
+
+  function loadPref(key, fallback) {
+    try { return localStorage.getItem("ce-stats-" + key) || fallback; } catch { return fallback; }
+  }
+  function savePref(key, value) {
+    try { localStorage.setItem("ce-stats-" + key, value); } catch { /* storage unavailable */ }
+  }
+  function cssVar(name) { return getComputedStyle(document.documentElement).getPropertyValue(name).trim(); }
+
+  // ── formatting ─────────────────────────────────────────────────────────────
+  function compact(n) {
+    if (n === null || n === undefined || Number.isNaN(n)) return "–";
+    const abs = Math.abs(n);
+    if (abs >= 1e9) return (n / 1e9).toFixed(1).replace(/\.0$/, "") + "B";
+    if (abs >= 1e6) return (n / 1e6).toFixed(1).replace(/\.0$/, "") + "M";
+    if (abs >= 1e4) return (n / 1e3).toFixed(1).replace(/\.0$/, "") + "K";
+    return Math.round(n).toLocaleString();
+  }
+  function ms(v) {
+    if (v === null || v === undefined) return "–";
+    if (v >= 60000) return (v / 60000).toFixed(1).replace(/\.0$/, "") + " min";
+    if (v >= 1000) return (v / 1000).toFixed(v >= 10000 ? 0 : 1) + " s";
+    return Math.round(v) + " ms";
+  }
+  function bytes(v) {
+    if (v === null || v === undefined) return "–";
+    const units = ["B", "KB", "MB", "GB", "TB"];
+    let i = 0, n = v;
+    while (n >= 1024 && i < units.length - 1) { n /= 1024; i++; }
+    return (n >= 100 || i === 0 ? n.toFixed(0) : n.toFixed(1)) + " " + units[i];
+  }
+  function pct(v, digits = 1) { return v === null || v === undefined ? "–" : (v * 100).toFixed(digits) + "%"; }
+  function ago(ts) {
+    if (!ts) return "never";
+    const s = Math.max(0, Date.now() / 1000 - ts);
+    if (s < 90) return Math.round(s) + "s ago";
+    if (s < 5400) return Math.round(s / 60) + " min ago";
+    if (s < 172800) return Math.round(s / 3600) + " h ago";
+    return Math.round(s / 86400) + " days ago";
+  }
+  function when(ts, bucket) {
+    const d = new Date(ts * 1000);
+    if (bucket && bucket < 86400) return d.toLocaleString(undefined, { month: "short", day: "numeric", hour: "numeric" });
+    return d.toLocaleDateString(undefined, { month: "short", day: "numeric" });
+  }
+  function el(tag, attrs = {}, children = []) {
+    const node = document.createElement(tag);
+    for (const [k, v] of Object.entries(attrs)) {
+      if (k === "class") node.className = v;
+      else if (k === "text") node.textContent = v;
+      else if (k === "style") node.setAttribute("style", v);
+      else node.setAttribute(k, v);
+    }
+    for (const child of [].concat(children)) {
+      if (child === null || child === undefined) continue;
+      node.appendChild(typeof child === "string" ? document.createTextNode(child) : child);
+    }
+    return node;
+  }
+  function svgEl(tag, attrs = {}) {
+    const node = document.createElementNS("http://www.w3.org/2000/svg", tag);
+    for (const [k, v] of Object.entries(attrs)) node.setAttribute(k, v);
+    return node;
+  }
+  function replace(target, ...nodes) { target.replaceChildren(...nodes.filter(Boolean)); }
+
+  // ── status icon (shape + color, never color alone) ────────────────────────
+  function statusIcon(level) {
+    const svg = svgEl("svg", { width: 14, height: 14, viewBox: "0 0 14 14", "aria-hidden": "true" });
+    const color = cssVar(level === "good" ? "--good" : level === "warning" ? "--warning" : level === "critical" ? "--critical" : "--neutral");
+    svg.appendChild(svgEl("circle", { cx: 7, cy: 7, r: 7, fill: color }));
+    const ink = "#ffffff";
+    if (level === "good") svg.appendChild(svgEl("path", { d: "M4 7.2l2 2 4-4.4", fill: "none", stroke: ink, "stroke-width": 1.8, "stroke-linecap": "round", "stroke-linejoin": "round" }));
+    else if (level === "critical") svg.appendChild(svgEl("path", { d: "M4.6 4.6l4.8 4.8M9.4 4.6l-4.8 4.8", stroke: ink, "stroke-width": 1.8, "stroke-linecap": "round" }));
+    else if (level === "warning") { svg.appendChild(svgEl("path", { d: "M7 3.6v4.2", stroke: ink, "stroke-width": 1.8, "stroke-linecap": "round" })); svg.appendChild(svgEl("circle", { cx: 7, cy: 10.2, r: 1, fill: ink })); }
+    else svg.appendChild(svgEl("path", { d: "M4.4 7h5.2", stroke: ink, "stroke-width": 1.8, "stroke-linecap": "round" }));
+    return svg;
+  }
+  function statusBadge(level, text) {
+    return el("span", { class: "status" }, [statusIcon(level), el("span", { text })]);
+  }
+
+  // ── tooltip ─────────────────────────────────────────────────────────────────
+  function showTip(container, x, y, head, rows) {
+    const children = [el("div", { class: "t-head", text: head })];
+    for (const row of rows) {
+      const key = row.color ? el("span", { class: "key-line", style: "background:" + row.color }) : null;
+      children.push(el("div", { class: "t-row" }, [key, el("strong", { text: row.value }), el("span", { class: "t-name", text: row.name })]));
+    }
+    tooltip.replaceChildren(...children);
+    tooltip.style.display = "block";
+    const rect = container.getBoundingClientRect();
+    const tw = tooltip.offsetWidth, th = tooltip.offsetHeight;
+    let left = rect.left + window.scrollX + x + 14;
+    if (left + tw > window.scrollX + document.documentElement.clientWidth - 8) left = rect.left + window.scrollX + x - tw - 14;
+    tooltip.style.left = Math.max(8, left) + "px";
+    tooltip.style.top = (rect.top + window.scrollY + Math.max(0, y - th / 2)) + "px";
+  }
+  function hideTip() { tooltip.style.display = "none"; }
+
+  // ── chart primitives ──────────────────────────────────────────────────────
+  function niceMax(v) {
+    if (!v || v <= 0) return 1;
+    const exp = Math.pow(10, Math.floor(Math.log10(v)));
+    for (const step of [1, 2, 2.5, 5, 10]) if (v <= step * exp) return step * exp;
+    return 10 * exp;
+  }
+  function frame(container, height) {
+    const width = Math.max(280, container.clientWidth || 600);
+    const svg = svgEl("svg", { viewBox: `0 0 ${width} ${height}`, role: "img" });
+    return { svg, width, height, m: { top: 8, right: 12, bottom: 22, left: 48 } };
+  }
+  function yAxis(f, max, fmt) {
+    const g = svgEl("g", { class: "axis" });
+    const plotH = f.height - f.m.top - f.m.bottom;
+    for (let i = 0; i <= 4; i++) {
+      const v = (max / 4) * i;
+      const y = f.m.top + plotH - (plotH * i) / 4;
+      g.appendChild(svgEl("line", { x1: f.m.left, x2: f.width - f.m.right, y1: y, y2: y, class: i === 0 ? "baseline" : "gridline" }));
+      const t = svgEl("text", { x: f.m.left - 8, y: y + 4, "text-anchor": "end" });
+      t.textContent = fmt(v);
+      g.appendChild(t);
+    }
+    f.svg.appendChild(g);
+  }
+  function xLabels(f, points, bucket) {
+    const g = svgEl("g", { class: "axis" });
+    const n = points.length;
+    if (!n) return;
+    const plotW = f.width - f.m.left - f.m.right;
+    const ticks = Math.min(n, Math.max(2, Math.floor(plotW / 90)));
+    const seen = new Set();
+    for (let i = 0; i < ticks; i++) {
+      const idx = Math.round((i * (n - 1)) / Math.max(1, ticks - 1));
+      if (seen.has(idx)) continue;
+      seen.add(idx);
+      const x = f.m.left + (n === 1 ? plotW / 2 : (plotW * idx) / (n - 1));
+      const t = svgEl("text", { x, y: f.height - 4, "text-anchor": i === 0 ? "start" : i === ticks - 1 ? "end" : "middle" });
+      t.textContent = when(points[idx].t, bucket);
+      g.appendChild(t);
+    }
+    f.svg.appendChild(g);
+  }
+  function legend(items, kind) {
+    return el("div", { class: "legend" }, items.map(([label, color]) =>
+      el("span", {}, [el("span", { class: kind === "line" ? "key-line" : "key-rect", style: "background:" + color }), label])));
+  }
+  function emptyChart(container, message) {
+    replace(container, el("div", { class: "empty", text: message }));
+  }
+  function tableView(headers, rows) {
+    const thead = el("thead", {}, el("tr", {}, headers.map((h, i) => el("th", { class: i ? "num" : "", text: h }))));
+    const tbody = el("tbody", {}, rows.map((r) => el("tr", {}, r.map((c, i) => el("td", { class: i ? "num" : "", text: String(c) })))));
+    return el("details", { class: "table-view" }, [el("summary", { text: "Table view" }),
+      el("div", { class: "table-wrap" }, el("table", {}, [thead, tbody]))]);
+  }
+
+  // Line chart: series = [{name, colorVar, values:[number|null]}], points = [{t}]
+  function lineChart(container, points, series, opts) {
+    const hasData = series.some((s) => s.values.some((v) => v !== null && v !== undefined));
+    if (!hasData) return emptyChart(container, opts.empty);
+    const f = frame(container, 200);
+    const all = series.flatMap((s) => s.values.filter((v) => v !== null && v !== undefined));
+    const max = niceMax(Math.max(...all));
+    yAxis(f, max, opts.fmtAxis);
+    xLabels(f, points, opts.bucket);
+    const plotW = f.width - f.m.left - f.m.right;
+    const plotH = f.height - f.m.top - f.m.bottom;
+    const xAt = (i) => f.m.left + (points.length === 1 ? plotW / 2 : (plotW * i) / (points.length - 1));
+    const yAt = (v) => f.m.top + plotH - (plotH * v) / max;
+    series.forEach((s, si) => {
+      const color = cssVar(s.colorVar);
+      let d = "", area = "", start = null, runStart = null;
+      s.values.forEach((v, i) => {
+        if (v === null || v === undefined) { if (runStart !== null && si === 0 && opts.area) area += `L${xAt(i - 1)},${yAt(0)}Z`; runStart = null; start = null; return; }
+        const cmd = start === null ? "M" : "L";
+        d += `${cmd}${xAt(i)},${yAt(v)}`;
+        if (si === 0 && opts.area) area += (runStart === null ? `M${xAt(i)},${yAt(0)}L` : "L") + `${xAt(i)},${yAt(v)}`;
+        if (runStart === null) runStart = i;
+        start = i;
+      });
+      if (si === 0 && opts.area && runStart !== null) area += `L${xAt(start)},${yAt(0)}Z`;
+      if (si === 0 && opts.area && area) f.svg.appendChild(svgEl("path", { d: area, fill: cssVar("--area-1"), stroke: "none" }));
+      f.svg.appendChild(svgEl("path", { d, fill: "none", stroke: color, "stroke-width": 2, "stroke-linejoin": "round", "stroke-linecap": "round" }));
+      // isolated points get a dot so single-bucket data is visible
+      s.values.forEach((v, i) => {
+        const prev = s.values[i - 1], next = s.values[i + 1];
+        if (v !== null && v !== undefined && (prev === null || prev === undefined) && (next === null || next === undefined)) {
+          f.svg.appendChild(svgEl("circle", { cx: xAt(i), cy: yAt(v), r: 4, fill: color, stroke: cssVar("--surface-1"), "stroke-width": 2 }));
+        }
+      });
+    });
+    const cross = svgEl("line", { y1: f.m.top, y2: f.m.top + plotH, stroke: cssVar("--text-muted"), "stroke-width": 1, opacity: 0 });
+    f.svg.appendChild(cross);
+    const hit = svgEl("rect", { x: f.m.left, y: f.m.top, width: plotW, height: plotH, fill: "transparent", tabindex: 0 });
+    f.svg.appendChild(hit);
+    const nearest = (clientX) => {
+      const rect = f.svg.getBoundingClientRect();
+      const x = ((clientX - rect.left) / rect.width) * f.width;
+      return Math.max(0, Math.min(points.length - 1, Math.round(((x - f.m.left) / plotW) * (points.length - 1))));
+    };
+    const show = (i) => {
+      const rect = f.svg.getBoundingClientRect();
+      const scale = rect.width / f.width;
+      cross.setAttribute("x1", xAt(i)); cross.setAttribute("x2", xAt(i)); cross.setAttribute("opacity", 0.6);
+      showTip(container, xAt(i) * scale, f.m.top * scale + 40, when(points[i].t, opts.bucket) + (opts.extra ? " · " + opts.extra(i) : ""),
+        series.map((s) => ({ color: cssVar(s.colorVar), name: s.name, value: s.values[i] === null || s.values[i] === undefined ? "–" : opts.fmt(s.values[i]) })));
+    };
+    let focusIdx = points.length - 1;
+    hit.addEventListener("pointermove", (e) => show(nearest(e.clientX)));
+    hit.addEventListener("pointerleave", () => { cross.setAttribute("opacity", 0); hideTip(); });
+    hit.addEventListener("focus", () => show(focusIdx));
+    hit.addEventListener("blur", () => { cross.setAttribute("opacity", 0); hideTip(); });
+    hit.addEventListener("keydown", (e) => {
+      if (e.key === "ArrowLeft") { focusIdx = Math.max(0, focusIdx - 1); show(focusIdx); e.preventDefault(); }
+      if (e.key === "ArrowRight") { focusIdx = Math.min(points.length - 1, focusIdx + 1); show(focusIdx); e.preventDefault(); }
+    });
+    f.svg.setAttribute("aria-label", opts.label);
+    const nodes = [];
+    if (series.length > 1) nodes.push(legend(series.map((s) => [s.name, cssVar(s.colorVar)]), "line"));
+    nodes.push(f.svg);
+    nodes.push(tableView(["Period", ...series.map((s) => s.name)],
+      points.map((p, i) => [when(p.t, opts.bucket), ...series.map((s) => (s.values[i] === null || s.values[i] === undefined ? "–" : opts.fmt(s.values[i])))])));
+    replace(container, ...nodes);
+  }
+
+  // Stacked column chart: stacks = [{name, colorVar, values:[n]}]
+  function stackedColumns(container, points, stacks, opts) {
+    const totals = points.map((_, i) => stacks.reduce((sum, s) => sum + (s.values[i] || 0), 0));
+    if (!totals.some((t) => t > 0)) return emptyChart(container, opts.empty);
+    const f = frame(container, opts.height || 200);
+    const max = niceMax(Math.max(...totals));
+    yAxis(f, max, compact);
+    xLabels(f, points, opts.bucket);
+    const plotW = f.width - f.m.left - f.m.right;
+    const plotH = f.height - f.m.top - f.m.bottom;
+    const slot = plotW / points.length;
+    const barW = Math.max(1, Math.min(24, slot - 2));
+    const gap = 2;
+    const surface = cssVar("--surface-1");
+    points.forEach((p, i) => {
+      const x = f.m.left + slot * i + (slot - barW) / 2;
+      let y = f.m.top + plotH;
+      const visible = stacks.map((s, si) => [s, si, s.values[i] || 0]).filter(([, , v]) => v > 0);
+      visible.forEach(([s, , v], vi) => {
+        const h = (plotH * v) / max;
+        const top = vi === visible.length - 1;
+        const segH = Math.max(0, h - (vi > 0 ? gap : 0));
+        const segY = y - h;
+        const r = top ? Math.min(4, barW / 2, segH) : 0;
+        const path = r > 0
+          ? `M${x},${segY + segH + (vi > 0 ? 0 : 0)}V${segY + r}Q${x},${segY} ${x + r},${segY}H${x + barW - r}Q${x + barW},${segY} ${x + barW},${segY + r}V${segY + segH}Z`
+          : `M${x},${segY}H${x + barW}V${segY + segH}H${x}Z`;
+        f.svg.appendChild(svgEl("path", { d: path, fill: cssVar(s.colorVar) }));
+        y -= h;
+      });
+      void surface;
+      const hit = svgEl("rect", { x: f.m.left + slot * i, y: f.m.top, width: slot, height: plotH, fill: "transparent", tabindex: 0 });
+      const show = () => {
+        const rect = f.svg.getBoundingClientRect();
+        const scale = rect.width / f.width;
+        showTip(container, (x + barW / 2) * scale, f.m.top * scale + 40, when(p.t, opts.bucket) + " · " + compact(totals[i]) + " total",
+          stacks.filter((s) => s.values[i]).reverse().map((s) => ({ color: cssVar(s.colorVar), name: s.name, value: compact(s.values[i]) })));
+      };
+      hit.addEventListener("pointerenter", show);
+      hit.addEventListener("focus", show);
+      hit.addEventListener("pointerleave", hideTip);
+      hit.addEventListener("blur", hideTip);
+      f.svg.appendChild(hit);
+    });
+    f.svg.setAttribute("aria-label", opts.label);
+    replace(container,
+      legend(stacks.map((s) => [s.name, cssVar(s.colorVar)]), "rect"),
+      f.svg,
+      tableView(["Period", ...stacks.map((s) => s.name), "Total"],
+        points.map((p, i) => [when(p.t, opts.bucket), ...stacks.map((s) => s.values[i] || 0), totals[i]])));
+  }
+
+  function hBars(container, rows, opts) {
+    if (!rows.length) return emptyChart(container, opts.empty);
+    const max = Math.max(...rows.map((r) => r.value)) || 1;
+    replace(container, ...rows.map((r) => {
+      const fill = el("div", { class: "bar-fill", style: `width:${(100 * r.value) / max}%` });
+      const row = el("div", { class: "bar-row", tabindex: 0 }, [
+        el("div", { class: "bl", text: r.label, title: r.label }),
+        el("div", { class: "bar-track" }, fill),
+        el("div", { class: "bv", text: opts.fmt ? opts.fmt(r.value) : compact(r.value) }),
+      ]);
+      return row;
+    }));
+  }
+
+  // ── sections ───────────────────────────────────────────────────────────────
+  function tile(label, value, meta, opts = {}) {
+    const valueNode = opts.badge ? el("div", { class: "value", style: "font-size:20px" }, opts.badge) : el("div", { class: "value", text: value });
+    return el("div", { class: "card tile " + (opts.span || "span-3") + (opts.hero ? " hero" : "") }, [
+      el("div", { class: "label", text: label }), valueNode, meta ? el("div", { class: "meta", text: meta }) : null,
+    ]);
+  }
+
+  function renderHealth() {
+    const o = state.overview, s = state.series;
+    const health = o.health || {};
+    const rest = health.rest, mcp = health.mcp, deep = health.rest_deep;
+    const up = (probe) => !probe ? ["neutral", "No data yet"] : probe.ok ? ["good", "Up"] : ["critical", "Down"];
+    const [rl, rt] = up(rest), [ml, mt] = up(mcp);
+    const deepStatus = deep && deep.detail && deep.detail.status;
+    const dl = !deep ? "neutral" : deepStatus === "ok" ? "good" : deepStatus === "degraded" ? "warning" : "critical";
+    const dt = !deep ? "No data yet" : deepStatus ? deepStatus[0].toUpperCase() + deepStatus.slice(1) : "Error";
+    const upPct = (t) => (s.uptime[t] && s.uptime[t].uptime_pct !== null ? s.uptime[t].uptime_pct.toFixed(2) + "% uptime (" + state.range + ")" : "No checks in range");
+    replace($("health-tiles"),
+      tile("REST API :8088", null, (rest ? "checked " + ago(rest.checked_at) + " · " : "") + upPct("rest"), { badge: statusBadge(rl, rt) }),
+      tile("MCP transport :8089", null, (mcp ? "checked " + ago(mcp.checked_at) + " · " : "") + upPct("mcp"), { badge: statusBadge(ml, mt) }),
+      tile("Dependencies", null, deep ? "full probe " + ago(deep.checked_at) : "runs every " + Math.round(o.poll.deep_interval_s / 60) + " min", { badge: statusBadge(dl, dt) }),
+      tile("Stuck agent runs", String(o.stuck_runs.length), o.stuck_runs.length ? "running for over 1 hour" : "none"),
+    );
+    $("health-note").textContent = `Polled every ${Math.round(o.poll.interval_s)}s by this dashboard. History starts when the dashboard first ran.`;
+
+    const comps = (deep && deep.detail && deep.detail.components) || {};
+    const names = Object.keys(comps);
+    if (!names.length) {
+      replace($("components"), el("div", { class: "empty", text: deep ? "Full probe failed: " + JSON.stringify(deep.detail) : "Waiting for the first full health probe." }));
+    } else {
+      replace($("components"), ...names.map((name) => {
+        const c = comps[name];
+        const detail = [c.model, c.latency_ms !== undefined && c.latency_ms !== null ? ms(c.latency_ms) + " round trip" : null].filter(Boolean).join(" · ");
+        return el("div", { class: "comp" }, [statusIcon(c.ok ? "good" : "critical"), el("span", { class: "name", text: COMPONENT_NAMES[name] || name }), el("span", { class: "detail", text: detail, title: detail })]);
+      }));
+    }
+
+    const incidents = ["rest", "mcp"].flatMap((t) => (s.uptime[t] ? s.uptime[t].incidents : []));
+    const rows = [];
+    for (const inc of incidents.sort((a, b) => b.started_at - a.started_at).slice(0, 8)) {
+      const dur = inc.ended_at ? ms((inc.ended_at - inc.started_at) * 1000) : "ongoing";
+      rows.push(el("tr", {}, [el("td", { text: inc.target.toUpperCase() + " down" }), el("td", { text: when(inc.started_at, 3600) }), el("td", { class: "num", text: dur })]));
+    }
+    for (const run of o.stuck_runs.slice(0, 8)) {
+      rows.push(el("tr", { class: "dim" }, [el("td", { text: "Stuck: " + run.event_id }), el("td", { text: when(run.started_at, 3600) }), el("td", { class: "num", text: ago(run.started_at) })]));
+    }
+    replace($("incidents"), rows.length
+      ? el("div", { class: "table-wrap" }, el("table", {}, [el("thead", {}, el("tr", {}, [el("th", { text: "Event" }), el("th", { text: "Started" }), el("th", { class: "num", text: "Duration" })])), el("tbody", {}, rows)]))
+      : el("div", { class: "empty", text: "No outages or stuck runs in this range." }));
+  }
+
+  function renderServe() {
+    const s = state.series, lat = s.latency;
+    const since = s.metrics_since;
+    $("serve-note").textContent = since
+      ? "REST, MCP and model latency recorded since " + new Date(since * 1000).toLocaleString() + ". Agent run duration covers all history."
+      : "REST, MCP and model latency start recording once the services restart with metric persistence. Agent run duration covers all history.";
+    const mcpTrend = lat.trend.mcp_tool;
+    lineChart($("chart-mcp-trend"), mcpTrend, [
+      { name: "p50", colorVar: "--series-1", values: mcpTrend.map((p) => p.p50_ms) },
+      { name: "p95", colorVar: "--series-2", values: mcpTrend.map((p) => p.p95_ms) },
+    ], { fmt: ms, fmtAxis: ms, bucket: s.bucket_s, label: "MCP tool latency over time", empty: "No MCP calls recorded in this range yet.", extra: (i) => compact(mcpTrend[i].count) + " calls" });
+    const run = s.agent_run_duration.trend;
+    lineChart($("chart-run-trend"), run, [
+      { name: "p50", colorVar: "--series-1", values: run.map((p) => p.p50_ms) },
+      { name: "p95", colorVar: "--series-2", values: run.map((p) => p.p95_ms) },
+    ], { fmt: ms, fmtAxis: ms, bucket: s.bucket_s, label: "Agent run duration over time", empty: "No completed agent runs in this range.", extra: (i) => compact(run[i].count) + " runs" });
+
+    const groups = [["mcp_tool", "MCP tool"], ["request", "REST"], ["inference", "Model"], ["agent_run", "Agent run"]];
+    const rows = [];
+    for (const [kind, label] of groups) {
+      for (const e of lat.series[kind] || []) {
+        rows.push(el("tr", { class: e.monitoring ? "dim" : "" }, [
+          el("td", { text: label + " · " + e.key + (e.monitoring ? " (monitoring)" : "") }),
+          el("td", { class: "num", text: compact(e.count) }),
+          el("td", { class: "num", text: ms(e.p50_ms) }),
+          el("td", { class: "num", text: ms(e.p95_ms) }),
+          el("td", { class: "num", text: ms(e.p99_ms) }),
+          el("td", { class: "num", text: pct(e.error_rate) }),
+          el("td", { class: "num", text: compact(e.timeout_count) }),
+        ]));
+      }
+    }
+    $("latency-desc").textContent = `p50/p95/p99 per operation in this range. ${compact(lat.slow_request_count)} REST requests exceeded the ${ms(lat.slow_request_ms)} slow threshold.`;
+    replace($("latency-table"), rows.length
+      ? el("table", {}, [el("thead", {}, el("tr", {}, ["Operation", "Calls", "p50", "p95", "p99", "Errors", "Timeouts"].map((h, i) => el("th", { class: i ? "num" : "", text: h })))), el("tbody", {}, rows)])
+      : el("div", { class: "empty", text: "No latency samples in this range yet." }));
+  }
+
+  function renderSync() {
+    const s = state.series;
+    const vr = s.sync.vector_rows;
+    lineChart($("chart-vector-rows"), vr.map((p) => ({ t: p.t })), [{ name: "Rows", colorVar: "--series-1", values: vr.map((p) => p.rows) }],
+      { fmt: compact, fmtAxis: compact, bucket: 3600, label: "Vector table row count", empty: "Waiting for full health probes.", area: true });
+    const entries = [...s.sync.indexing, ...s.sync.embedding];
+    const label = (k) => ({ supabase_upsert_chunk: "Upsert chunk", supabase_already_indexed: "Dedupe check", supabase_search: "Vector search" }[k] || k.replace(/^embed:/, "Embed · "));
+    replace($("sync-table"), entries.length
+      ? el("table", {}, [el("thead", {}, el("tr", {}, ["Operation", "Calls", "p50", "p95", "Failures"].map((h, i) => el("th", { class: i ? "num" : "", text: h })))),
+        el("tbody", {}, entries.map((e) => el("tr", {}, [el("td", { text: label(e.key) }), el("td", { class: "num", text: compact(e.count) }), el("td", { class: "num", text: ms(e.p50_ms) }), el("td", { class: "num", text: ms(e.p95_ms) }), el("td", { class: "num", text: pct(e.error_rate) })])))])
+      : el("div", { class: "empty", text: "No indexing or embedding samples in this range yet." }));
+  }
+
+  function renderUsage() {
+    const s = state.series, u = s.usage;
+    const names = Object.keys(u.by_tool);
+    const top = names.slice(0, 4);
+    const stacks = top.map((name, i) => ({ name, colorVar: SERIES_VARS[i], values: u.series.map((p) => p.counts[name] || 0) }));
+    if (names.length > 4) stacks.push({ name: "Other", colorVar: "--series-5", values: u.series.map((p) => Object.entries(p.counts).filter(([k]) => !top.includes(k)).reduce((a, [, v]) => a + v, 0)) });
+    stackedColumns($("chart-usage"), u.series, stacks, { bucket: s.bucket_s, label: "Calls over time by tool", empty: "No calls recorded in this range." });
+    hBars($("top-repos"), u.top_repos.map((r) => ({ label: r.repo, value: r.count })), { empty: "No repo-scoped calls in this range." });
+    hBars($("by-tool"), names.map((n) => ({ label: n, value: u.by_tool[n] })), { empty: "No calls recorded in this range." });
+    const hourPoints = u.by_hour_local.map((v, h) => ({ t: h, v }));
+    const hc = $("chart-hours");
+    if (!u.by_hour_local.some((v) => v)) emptyChart(hc, "No calls recorded in this range.");
+    else {
+      const f = frame(hc, 160);
+      const max = niceMax(Math.max(...u.by_hour_local));
+      yAxis(f, max, compact);
+      const plotW = f.width - f.m.left - f.m.right, plotH = f.height - f.m.top - f.m.bottom;
+      const slot = plotW / 24, barW = Math.min(24, slot - 2);
+      const g = svgEl("g", { class: "axis" });
+      hourPoints.forEach((p, h) => {
+        const x = f.m.left + slot * h + (slot - barW) / 2;
+        const bh = (plotH * p.v) / max, y = f.m.top + plotH - bh;
+        if (p.v > 0) {
+          const r = Math.min(4, barW / 2, bh);
+          f.svg.appendChild(svgEl("path", { d: `M${x},${y + bh}V${y + r}Q${x},${y} ${x + r},${y}H${x + barW - r}Q${x + barW},${y} ${x + barW},${y + r}V${y + bh}Z`, fill: cssVar("--series-1") }));
+        }
+        if (h % 3 === 0) { const t = svgEl("text", { x: x + barW / 2, y: f.height - 4, "text-anchor": "middle" }); t.textContent = String(h).padStart(2, "0"); g.appendChild(t); }
+        const hit = svgEl("rect", { x: f.m.left + slot * h, y: f.m.top, width: slot, height: plotH, fill: "transparent", tabindex: 0 });
+        const show = () => { const rect = f.svg.getBoundingClientRect(); const sc = rect.width / f.width; showTip(hc, (x + barW / 2) * sc, f.m.top * sc + 30, String(h).padStart(2, "0") + ":00 local", [{ name: "calls", value: compact(p.v) }]); };
+        hit.addEventListener("pointerenter", show); hit.addEventListener("focus", show); hit.addEventListener("pointerleave", hideTip); hit.addEventListener("blur", hideTip);
+        f.svg.appendChild(hit);
+      });
+      f.svg.appendChild(g);
+      f.svg.setAttribute("aria-label", "Calls by hour of day");
+      replace(hc, f.svg, tableView(["Hour", "Calls"], hourPoints.map((p, h) => [String(h).padStart(2, "0") + ":00", p.v])));
+    }
+  }
+
+  function renderImpact() {
+    const s = state.series, im = s.impact;
+    const v = im.verification;
+    const verifyMeta = v.attempted ? `${compact(v.passed)} of ${compact(v.attempted)} checked runs passed; ${compact(v.unavailable)} had no usable verdict` : `${compact(v.unavailable)} runs had no usable verdict`;
+    replace($("impact-tiles"),
+      tile("Agent runs", compact(im.runs_total), "agent and issue-audit runs in this range", { hero: true, span: "span-3" }),
+      tile("Verification pass rate", pct(im.verification.pass_rate), verifyMeta),
+      tile("Context kept out of callers", "≈" + compact(im.offloaded_tokens_est) + " tokens", "MCP results returned as references (estimate: bytes ÷ 4)"),
+      tile("Context notes", compact(im.context_notes.total), "curated notes stored in this range"),
+      tile("Evidence complete", pct(im.evidence_complete_rate), "runs that read every required path"),
+      tile("Memory used", pct(im.memory_use_rate), "agent runs that injected prior memory"),
+    );
+    const pts = im.outcome_series;
+    stackedColumns($("chart-outcomes"), pts, OUTCOMES.map(([key, name, colorVar]) => ({ name, colorVar, values: pts.map((p) => p.counts[key] || 0) })),
+      { bucket: s.bucket_s, label: "Agent run outcomes over time", empty: "No agent runs in this range.", height: 220 });
+  }
+
+  function renderStorage() {
+    const st = state.overview.storage;
+    const usedPct = st.artifacts_max_mb > 0 ? st.artifacts_total_bytes / (st.artifacts_max_mb * 1024 * 1024) : null;
+    const meterColor = usedPct === null ? "--series-1" : usedPct >= 0.95 ? "--critical" : usedPct >= 0.8 ? "--warning" : "--series-1";
+    const capacity = el("div", { class: "card tile span-6" }, [
+      el("div", { class: "label", text: "Artifact store" }),
+      el("div", { class: "value", text: bytes(st.artifacts_total_bytes) }),
+      usedPct === null ? null : el("div", { class: "meter", role: "meter", "aria-valuemin": "0", "aria-valuemax": "100", "aria-valuenow": String(Math.round(usedPct * 100)), "aria-label": "Artifact store used" },
+        el("div", { style: `width:${Math.min(100, usedPct * 100)}%;background:var(${meterColor})` })),
+      el("div", { class: "meta", text: usedPct === null ? "eviction disabled" : `${pct(usedPct, 0)} of the ${st.artifacts_max_mb} MB eviction limit; oldest artifacts are deleted past it` }),
+    ]);
+    const disk = st.disk || {};
+    const logs = st.log_bytes || {};
+    replace($("storage-tiles"),
+      capacity,
+      tile("Disk free", bytes(disk.free_bytes), disk.total_bytes ? `of ${bytes(disk.total_bytes)} on this volume` : "", { span: "span-3" }),
+      tile("Growth", bytes(st.record_bytes_per_day_30d) + "/day", "record bytes, last 30 days", { span: "span-3" }),
+      tile("Records", compact(st.records), bytes(st.records_bytes), { span: "span-3" }),
+      tile("Markdown", compact(st.markdown), bytes(st.markdown_bytes), { span: "span-3" }),
+      tile("Metrics DB", bytes(st.metrics_db_bytes), st.metrics_since ? "since " + new Date(st.metrics_since * 1000).toLocaleDateString() : "no samples yet", { span: "span-3" }),
+      tile("Logs", bytes(Object.values(logs).reduce((a, v) => a + (v || 0), 0)), Object.entries(logs).filter(([, v]) => v !== null).map(([k, v]) => k.replace(".log", "") + " " + bytes(v)).join(" · "), { span: "span-3" }),
+    );
+    const lastRows = (state.series.sync.vector_rows || []).slice(-1)[0];
+    $("storage-note").textContent = "Local disk only. Supabase database size is not available to this dashboard" + (lastRows ? `; the vector table had ${compact(lastRows.rows)} rows at the last probe.` : ".");
+    $("footer").textContent = `Metrics DB: ${st.metrics_db_path} · Artifacts: ${st.artifacts_dir} · REST ${state.overview.poll.rest_url} · MCP ${state.overview.poll.mcp_url}`;
+  }
+
+  function render() {
+    if (!state.overview || !state.series) return;
+    $("subtitle").textContent = "Updated " + new Date(state.series.generated_at * 1000).toLocaleTimeString() + " · refreshes every 30s";
+    for (const fn of [renderHealth, renderServe, renderSync, renderUsage, renderImpact, renderStorage]) {
+      try { fn(); } catch (err) { console.error(fn.name, err); }
+    }
+  }
+
+  async function load() {
+    if (state.inflight) return;
+    state.inflight = true;
+    $("app").classList.add("loading");
+    try {
+      const [o, s] = await Promise.all([
+        fetch("/api/overview").then((r) => { if (!r.ok) throw new Error("overview " + r.status); return r.json(); }),
+        fetch("/api/series?range=" + encodeURIComponent(state.range)).then((r) => { if (!r.ok) throw new Error("series " + r.status); return r.json(); }),
+      ]);
+      state.overview = o; state.series = s;
+      render();
+    } catch (err) {
+      $("subtitle").textContent = "Could not load stats: " + err.message;
+    } finally {
+      state.inflight = false;
+      $("app").classList.remove("loading");
+    }
+  }
+
+  // ── controls ───────────────────────────────────────────────────────────────
+  if (!RANGES.includes(state.range)) state.range = "7d";
+  replace($("ranges"), ...RANGES.map((r) => {
+    const b = el("button", { type: "button", text: r === "all" ? "All" : r, "aria-pressed": String(r === state.range) });
+    b.addEventListener("click", () => {
+      state.range = r; savePref("range", r);
+      for (const btn of $("ranges").children) btn.setAttribute("aria-pressed", String(btn === b));
+      load();
+    });
+    return b;
+  }));
+  $("refresh").addEventListener("click", load);
+  const savedTheme = loadPref("theme", "");
+  if (savedTheme) document.documentElement.setAttribute("data-theme", savedTheme);
+  $("theme").addEventListener("click", () => {
+    const current = document.documentElement.getAttribute("data-theme") || (matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light");
+    const next = current === "dark" ? "light" : "dark";
+    document.documentElement.setAttribute("data-theme", next);
+    savePref("theme", next);
+    render();
+  });
+  let resizeTimer;
+  window.addEventListener("resize", () => { clearTimeout(resizeTimer); resizeTimer = setTimeout(render, 150); });
+  load();
+  setInterval(load, REFRESH_MS);
+})();
+</script>
+</body>
+</html>

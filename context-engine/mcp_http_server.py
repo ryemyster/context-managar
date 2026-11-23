@@ -363,5 +363,21 @@ async def vector_search(
     return await _delegate("vector_search", arguments)
 
 
+def startup_banner() -> str:
+    """One line with the effective adapter settings, so the log shows which
+    timeouts the launchd plist actually delivered."""
+    import mcp_server
+
+    return (
+        f"context-engine MCP on http://{MCP_HOST}:{MCP_PORT}/mcp -> {mcp_server.ENGINE_BASE} "
+        f"request_timeout={mcp_server.REQUEST_TIMEOUT:.0f}s "
+        f"run_timeout={mcp_server.RUN_TIMEOUT:.0f}s "
+        f"poll_interval={mcp_server.POLL_INTERVAL:g}s"
+    )
+
+
 if __name__ == "__main__":
+    import sys
+
+    print(startup_banner(), file=sys.stderr, flush=True)
     mcp.run(transport="streamable-http")

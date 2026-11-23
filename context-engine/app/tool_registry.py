@@ -21,6 +21,7 @@ Arcade.dev pattern compliance:
 from __future__ import annotations
 
 import json
+import os
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
@@ -61,18 +62,53 @@ class ToolMeta:
 
 # ── Helpers ────────────────────────────────────────────────────────────────────
 
+def _same_name_in_repo(resolved: Path, limit: int = 5) -> list[str]:
+    """Files or directories in the same owner/repo whose name matches the missing path.
+
+    Models often get the directory wrong but the file name right
+    (context-engine/app/mcp_server.py for context-engine/mcp_server.py); the
+    sibling listing alone never points them at the real location.
+    """
+    try:
+        parts = resolved.relative_to(config.REPO_ROOT).parts
+    except ValueError:
+        return []
+    if len(parts) < 3:
+        return []
+    repo = config.REPO_ROOT / parts[0] / parts[1]
+    if not repo.is_dir():
+        return []
+    found: list[str] = []
+    for root, dirnames, filenames in os.walk(repo):
+        dirnames[:] = sorted(name for name in dirnames if name not in config.SKIP_DIRS)
+        for name in (*dirnames, *sorted(filenames)):
+            if name == resolved.name and name not in config.NEVER_INDEX_FILES:
+                found.append(rel_path(Path(root) / name))
+                if len(found) >= limit:
+                    return found
+    return found
+
+
 def _find_candidates(resolved: Path, is_file: bool = False) -> list[str]:
-    """Walk up to the nearest existing ancestor and return its children as relative paths."""
+    """Suggest paths for a missing file or directory.
+
+    Same-named entries elsewhere in the repository come first, then the
+    children of the nearest existing ancestor.
+    """
+    candidates = _same_name_in_repo(resolved)
     anchor = resolved.parent if is_file else resolved
     while not anchor.exists() and anchor != config.REPO_ROOT:
         anchor = anchor.parent
-    if not anchor.exists() or anchor == config.REPO_ROOT:
-        return []
-    try:
-        children = sorted(anchor.iterdir())[:10]
-        return [rel_path(c) for c in children]
-    except PermissionError:
-        return []
+    if anchor.exists() and anchor != config.REPO_ROOT:
+        try:
+            candidates.extend(
+                rel_path(c)
+                for c in sorted(anchor.iterdir())
+                if c.name not in config.SKIP_DIRS and c.name not in config.NEVER_INDEX_FILES
+            )
+        except PermissionError:
+            pass
+    return list(dict.fromkeys(candidates))[:10]
 
 
 def _truncate(text: str) -> str:
@@ -80,6 +116,34 @@ def _truncate(text: str) -> str:
     if len(text) <= limit:
         return text
     return text[:limit] + f"\n...[truncated — {len(text) - limit} chars omitted. Use read_file with offset/limit to page.]"
+
+
+def _numbered_lines(lines: list[str], start: int, end: int) -> str:
+    """Render lines[start:end] with 1-indexed line numbers within the result limit.
+
+    Numbers let the agent cite exact lines and the verifier check them. When the
+    output stops before EOF, the footer names the offset to continue from.
+    """
+    limit = config.AGENT_TOOL_RESULT_MAX_CHARS
+    end = min(end, len(lines))
+    out: list[str] = []
+    used = 0
+    last = start
+    for index in range(start, end):
+        rendered = f"{index + 1:>5}\t{lines[index]}"
+        if not out and len(rendered) > limit:
+            rendered = rendered[:limit] + " ...[line truncated]"
+        elif out and used + len(rendered) + 1 > limit:
+            break
+        out.append(rendered)
+        used += len(rendered) + 1
+        last = index + 1
+    if last < len(lines):
+        out.append(
+            f"...[showing lines {start + 1}-{last} of {len(lines)}; "
+            f"call read_file with offset={last + 1} to continue]"
+        )
+    return "\n".join(out)
 
 
 # ── Tool schemas (OpenAI / Ollama / MCP compatible) ────────────────────────────
@@ -147,7 +211,8 @@ _READ_SCHEMA = {
             "Read the contents of a specific file. "
             "Call this directly when the task provides an exact repository-relative file path. "
             "Otherwise use scan_directory or find_in_code first to identify the file. "
-            "Output is truncated if the file is large — use offset and limit to page through it. "
+            "Each line is prefixed with its 1-indexed line number; cite those numbers. "
+            "Long output ends with the offset to continue from — use offset and limit to page. "
             "Path must use 'owner/repo/path/to/file.ext' format."
         ),
         "parameters": {
@@ -306,7 +371,10 @@ async def _exec_scan_directory(arguments: dict) -> ToolResult:
                           recovery_hint=hint, candidates=candidates)
     files = walk_repo(base)
     paths = [rel_path(f) for f in files]
-    result = json.dumps({"path": path, "files": paths, "count": len(paths)}, indent=2)
+    listing = {"path": path, "files": paths, "count": len(paths)}
+    if base.is_file():
+        listing["note"] = "path is a file, not a directory; call read_file to read it"
+    result = json.dumps(listing, indent=2)
     return ToolResult(ok=True, data=_truncate(result))
 
 
@@ -325,7 +393,14 @@ async def _exec_find_in_code(arguments: dict) -> ToolResult:
         return ToolResult(ok=False, data=str(e), error_type="engine_down", retryable=True)
     if not matches:
         return ToolResult(ok=True, data=f"[no matches for '{query}' in '{path}']")
-    lines = [f"{m['path']}:{m['line_no']}: {m['line'][:120]}" for m in matches]
+    lines = []
+    for m in matches:
+        where = f"{m['path']}:{m['line_no']}"
+        if m.get("symbol") and m.get("symbol_line") != m["line_no"]:
+            where += f" (in {m['symbol']}, line {m['symbol_line']})"
+        lines.append(f"{where}: {m['line'][:120]}")
+        for extra in m.get("also", []):
+            lines.append(f"{m['path']}:{extra['line_no']}: {extra['line'][:120]}")
     return ToolResult(ok=True, data=_truncate("\n".join(lines)))
 
 
@@ -347,7 +422,7 @@ async def _exec_read_file(arguments: dict) -> ToolResult:
         return ToolResult(ok=False, data=str(e), error_type="engine_down", retryable=True)
     if not resolved.exists():
         candidates = _find_candidates(resolved, is_file=True)
-        hint = (f"'{file}' not found. Nearby files: {candidates[:5]}"
+        hint = (f"'{file}' not found. Did you mean one of: {candidates[:5]}?"
                 if candidates else f"'{file}' not found.")
         return ToolResult(ok=False, data=f"file not found: '{file}'",
                           error_type="needs_confirmation", retryable=True,
@@ -372,8 +447,7 @@ async def _exec_read_file(arguments: dict) -> ToolResult:
             ),
         )
     end = (start + int(limit)) if limit else len(lines)
-    sliced = "\n".join(lines[start:end])
-    return ToolResult(ok=True, data=_truncate(sliced))
+    return ToolResult(ok=True, data=_numbered_lines(lines, start, end))
 
 
 async def _exec_grep(arguments: dict) -> ToolResult:

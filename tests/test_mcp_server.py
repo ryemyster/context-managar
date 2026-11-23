@@ -317,6 +317,35 @@ async def test_investigate_reference_summary_marks_partial_run_with_evidence():
 
 
 @pytest.mark.asyncio
+async def test_investigate_reference_summary_keeps_verified_answer_readable(monkeypatch):
+    monkeypatch.setattr(mcp, "MCP_INLINE_LIMIT", 1000)
+    answer = "In factory.py:\n- ollama maps to OllamaProvider (lines 9-10)\n" + "- detail " * 40
+    payload = {
+        "status": "verified",
+        "stopped_reason": "final_answer",
+        "verification": {"passed": True},
+        "final_answer": answer,
+        "tool_calls_made": [{"name": "read_file"}],
+        "artifacts": {"event_id": "agents-run-3", "markdown": "/tmp/agent.md"},
+    }
+    with patch.object(mcp.artifact_store, "write_record", return_value={
+        "event_id": "mcp-investigate-3", "record": "/tmp/r.json", "markdown": None, "event_log": "/tmp/e.jsonl",
+    }):
+        result = mcp._reference_response("investigate_codebase", {"task": "Inspect"}, payload)
+
+    assert result["summary"] == "Agent run verified; 1 tool calls.\n" + answer.strip()
+
+    payload["final_answer"] = "x" * 1500
+    with patch.object(mcp.artifact_store, "write_record", return_value={
+        "event_id": "mcp-investigate-4", "record": "/tmp/r.json", "markdown": None, "event_log": "/tmp/e.jsonl",
+    }):
+        result = mcp._reference_response("investigate_codebase", {"task": "Inspect"}, payload)
+
+    assert result["summary"].endswith("[truncated; full answer at artifact_path]")
+    assert len(result["summary"]) < 1100
+
+
+@pytest.mark.asyncio
 async def test_inline_mode_preserves_full_large_result():
     payload = {"summary": "x" * 2000, "written_to": "/tmp/context-bundle.md"}
     with (

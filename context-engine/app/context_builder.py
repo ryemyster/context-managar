@@ -26,6 +26,52 @@ from .search_worker import find_in_repo
 from . import supabase_vector
 from .inference import inference
 
+def _string_list(max_items: int) -> dict:
+    return {"type": "array", "items": {"type": "string"}, "maxItems": max_items}
+
+# Constrains the synthesis JSON so it always parses; mirrors the prompt in
+# build_context(). Audit rows follow the contract that prompt describes.
+_CONTEXT_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "summary": {"type": "string"},
+        "risks": _string_list(6),
+        "suggested_files": _string_list(12),
+        "audit_table": {
+            "type": "array",
+            "maxItems": 20,
+            "items": {
+                "type": "object",
+                "properties": {
+                    "issue": {"type": "string"},
+                    "status": {
+                        "type": "string",
+                        "enum": [
+                            "complete",
+                            "partial",
+                            "stub/docs only",
+                            "insufficient evidence",
+                        ],
+                    },
+                    "evidence_files": _string_list(8),
+                    "missing_evidence": _string_list(6),
+                    "recommendation": {"type": "string"},
+                },
+                "required": [
+                    "issue",
+                    "status",
+                    "evidence_files",
+                    "missing_evidence",
+                    "recommendation",
+                ],
+                "additionalProperties": False,
+            },
+        },
+    },
+    "required": ["summary", "risks", "suggested_files", "audit_table"],
+    "additionalProperties": False,
+}
+
 
 def _normalize_prefix(path: str) -> str:
     return path.strip().strip("/")
@@ -302,7 +348,7 @@ Respond with JSON only — no markdown fences:
   "audit_table": []
 }}"""
 
-    raw    = await inference.generate(prompt)
+    raw    = await inference.generate(prompt, response_schema=_CONTEXT_SCHEMA)
     parsed = inference.parse_json_response(raw)
 
     summary         = parsed.get("summary",         raw[:400] if not parsed else "")

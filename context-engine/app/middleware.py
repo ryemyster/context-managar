@@ -15,6 +15,16 @@ from .metrics import metrics
 _BYPASS_PATHS = {"/health", "/healthcheck", "/setup"}
 
 
+def _metric_path(request: Request) -> str:
+    """
+    Route template for metric keys (`/agents/run/status/{run_id}`), so each run
+    id does not become its own endpoint series. Falls back to the raw path for
+    unmatched requests (404s).
+    """
+    route = request.scope.get("route")
+    return getattr(route, "path", None) or request.url.path
+
+
 class AuthMiddleware(BaseHTTPMiddleware):
     """
     API key enforcement. Enabled only when CONTEXT_ENGINE_API_KEY is set.
@@ -52,7 +62,7 @@ class RequestLogMiddleware(BaseHTTPMiddleware):
             request_id_var.reset(token)
         dur = time.monotonic() - t0
         ms  = dur * 1000
-        metrics.record_request(request.method, request.url.path, response.status_code, ms)
+        metrics.record_request(request.method, _metric_path(request), response.status_code, ms)
         slow = ms > config.SLOW_REQUEST_MS
         lvl = log.warning if (response.status_code >= 500 or slow) else log.info
         extra = " SLOW" if slow else ""

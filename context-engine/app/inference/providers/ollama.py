@@ -3,6 +3,7 @@
 import httpx
 
 from ...logger import log
+from ._http import raise_with_detail as _raise_with_detail
 from ..models import (
     ChatRequest,
     EmbeddingRequest,
@@ -31,11 +32,14 @@ class OllamaProvider:
             "model": request.model,
             "prompt": request.prompt,
             "stream": False,
+            "think": False,
             "options": {
                 "temperature": request.temperature,
                 "num_predict": request.max_tokens,
             },
         }
+        if request.response_schema:
+            payload["format"] = request.response_schema
         if request.context_window:
             payload["options"]["num_ctx"] = request.context_window
         payload.update(request.extra)
@@ -44,7 +48,7 @@ class OllamaProvider:
             json=payload,
             timeout=request.timeout,
         )
-        response.raise_for_status()
+        _raise_with_detail(response)
         return response.json().get("response", "").strip()
 
     async def chat(self, request: ChatRequest) -> dict:
@@ -70,7 +74,7 @@ class OllamaProvider:
             json=payload,
             timeout=request.timeout,
         )
-        response.raise_for_status()
+        _raise_with_detail(response)
         return response.json().get("message", {})
 
     async def embed(self, request: EmbeddingRequest) -> list[float] | None:
@@ -79,7 +83,7 @@ class OllamaProvider:
             json={"model": request.model, "prompt": request.text},
             timeout=request.timeout,
         )
-        response.raise_for_status()
+        _raise_with_detail(response)
         return response.json().get("embedding")
 
     async def list_models(self) -> list[str]:
@@ -105,6 +109,25 @@ class OllamaProvider:
         except Exception as exc:
             log.debug("ollama loaded_models failed: %s", exc)
         return []
+
+    async def loaded_context(self, model: str) -> int | None:
+        """Context length Ollama loaded the model with, from /api/ps.
+
+        Ollama silently loads a smaller context than num_ctx asks for when the
+        larger one does not fit in free memory (4096 on a 16 GB Mac running a
+        9b model), so the requested size cannot be trusted for prompt budgets.
+        """
+        try:
+            response = await self.get_client().get("/api/ps", timeout=5.0)
+            if response.status_code != 200:
+                return None
+            for entry in response.json().get("models", []):
+                name = entry.get("name") or entry.get("model") or ""
+                if name in (model, f"{model}:latest") and entry.get("context_length"):
+                    return int(entry["context_length"])
+        except Exception as exc:
+            log.debug("ollama loaded_context failed: %s", exc)
+        return None
 
     async def capabilities(self) -> ProviderCapabilities:
         models = await self.list_models()

@@ -14,6 +14,18 @@ from .inference import inference
 DIFF_HEADER_PATTERN = re.compile(r"^diff --git a/(.+?) b/(.+)$", re.MULTILINE)
 FILE_HEADER_PATTERN = re.compile(r'^(?:---|\+\+\+)\s+(?:[ab]/)?(.+)$', re.MULTILINE)
 
+# Constrains the model's JSON so it always parses; mirrors the prompt in review_diff().
+_REVIEW_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "summary": {"type": "string"},
+        "risks": {"type": "array", "items": {"type": "string"}, "maxItems": 8},
+        "test_recommendations": {"type": "array", "items": {"type": "string"}, "maxItems": 8},
+    },
+    "required": ["summary", "risks", "test_recommendations"],
+    "additionalProperties": False,
+}
+
 
 def extract_touched_files(diff_text: str) -> list[str]:
     """Extract file paths from diff headers."""
@@ -95,7 +107,7 @@ Respond with exactly:
     prompt_build_ms = int((time.monotonic() - t_prompt) * 1000)
 
     t_model = time.monotonic()
-    raw = await inference.generate_reasoning(prompt)
+    raw = await inference.generate_reasoning(prompt, response_schema=_REVIEW_SCHEMA)
     model_ms = int((time.monotonic() - t_model) * 1000)
 
     model_error = raw.startswith("[")

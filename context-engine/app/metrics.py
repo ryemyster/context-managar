@@ -9,6 +9,8 @@ from collections import Counter, deque
 from dataclasses import dataclass, field
 from typing import Any
 
+from .metrics_sink import sink
+
 
 MAX_SAMPLES = 512
 HEALTH_PROBE_TTL_S = 30.0
@@ -125,6 +127,8 @@ class MetricsStore:
         with self._lock:
             metric = self.endpoint_metrics.setdefault(key, RequestMetric())
             metric.record(status_code, duration_ms)
+        sink.enqueue("request", key, duration_ms, "error" if status_code >= 500 else "success",
+                     status_code=status_code)
 
     def record_inference(
         self,
@@ -139,16 +143,19 @@ class MetricsStore:
         with self._lock:
             metric = self.inference_metrics.setdefault(key, OutcomeMetric())
             metric.record(duration_ms, outcome)
+        sink.enqueue("inference", key, duration_ms, outcome)
 
     def record_vector(self, *, operation: str, duration_ms: float, outcome: str) -> None:
         with self._lock:
             metric = self.vector_metrics.setdefault(operation, OutcomeMetric())
             metric.record(duration_ms, outcome)
+        sink.enqueue("vector", operation, duration_ms, outcome)
 
     def record_agent_run(self, *, kind: str, duration_ms: float, outcome: str) -> None:
         with self._lock:
             metric = self.agent_metrics.setdefault(kind, OutcomeMetric())
             metric.record(duration_ms, outcome)
+        sink.enqueue("agent_run", kind, duration_ms, outcome)
 
     def update_health_probe(self, name: str, payload: dict[str, Any]) -> None:
         probe = {

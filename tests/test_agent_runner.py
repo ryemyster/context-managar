@@ -23,6 +23,7 @@ from app.agent_runner import (
     _looks_like_tool_intent_answer,
     _normalize_tool_arguments,
     _recover_text_tool_calls,
+    _verifier_evidence_block,
     _verify_answer,
     run_agent,
 )
@@ -198,11 +199,11 @@ async def test_run_agent_uses_structured_selector_then_finishes_from_evidence():
             "arguments": {"file": "owner/repo/app.py"},
         },
     }
-    finished = {"final_answer": "The title is Context Engine."}
-
-    with patch("app.agent_runner.inference.chat_with_tools", new_callable=AsyncMock), \
+    with patch("app.agent_runner.inference.chat_with_tools", new_callable=AsyncMock) as mock_chat, \
          patch("app.agent_runner.inference.select_tool_call", new_callable=AsyncMock,
-               side_effect=[selected, finished]) as mock_select, \
+               side_effect=[selected, {"finish": True}]) as mock_select, \
+         patch("app.agent_runner.inference.answer_from_evidence", new_callable=AsyncMock,
+               return_value={"final_answer": "The title is Context Engine."}) as mock_answer, \
          patch("app.agent_runner.tool_registry.get_tool_definitions", return_value=tool_defs), \
          patch("app.agent_runner.tool_registry.execute_tool", new_callable=AsyncMock) as mock_exec, \
          patch("app.agent_runner._preflight_memory", new_callable=AsyncMock, return_value=""), \
@@ -213,9 +214,68 @@ async def test_run_agent_uses_structured_selector_then_finishes_from_evidence():
         result = await run_agent("Inspect owner/repo/app.py", tools=["read_file"], max_iterations=3)
 
     assert result.stopped_reason == "final_answer"
+    assert result.final_answer == "The title is Context Engine."
     assert result.iterations == 2
     assert result.tool_calls_made[0]["name"] == "read_file"
     assert mock_select.await_count == 2
+    mock_answer.assert_awaited_once()
+    mock_chat.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_run_agent_finish_falls_back_to_native_when_synthesis_is_tool_intent():
+    """A finish whose synthesis only describes more work is not a final answer."""
+    tool_defs = [{"type": "function", "function": {"name": "read_file", "parameters": {"type": "object"}}}]
+    selected = {"function": {"name": "read_file", "arguments": {"file": "owner/repo/README.md"}}}
+    native_final = {"role": "assistant", "content": "The README starts with # context-engine.", "tool_calls": []}
+
+    with patch("app.agent_runner.tool_registry.get_tool_definitions", return_value=tool_defs), \
+         patch("app.agent_runner.inference.select_tool_call", new_callable=AsyncMock,
+               side_effect=[selected, {"finish": True}]), \
+         patch("app.agent_runner.inference.answer_from_evidence", new_callable=AsyncMock,
+               return_value={"final_answer": "We need to read rest of file."}), \
+         patch("app.agent_runner.inference.chat_with_tools", new_callable=AsyncMock,
+               return_value=native_final) as mock_chat, \
+         patch("app.agent_runner.tool_registry.execute_tool", new_callable=AsyncMock,
+               return_value=ToolResult(ok=True, data="# context-engine")), \
+         patch("app.agent_runner._preflight_memory", new_callable=AsyncMock, return_value=""), \
+         patch("app.agent_runner._verify_answer", new_callable=AsyncMock,
+               return_value={"passed": True}):
+        result = await run_agent("Read README", tools=["read_file"], max_iterations=3)
+
+    assert result.stopped_reason == "final_answer"
+    assert result.final_answer == "The README starts with # context-engine."
+    mock_chat.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_run_agent_verifier_sees_full_tool_result_but_response_does_not():
+    """The 300-char preview is for the response; the verifier gets the stored evidence."""
+    tool_defs = [{"type": "function", "function": {"name": "read_file", "parameters": {"type": "object"}}}]
+    body = "x" * 1000 + "\nraise ValueError('Unsupported inference provider')"
+    selected = {"function": {"name": "read_file", "arguments": {"file": "owner/repo/factory.py"}}}
+    captured = []
+
+    async def capture_verify(prompt, timeout=None):
+        captured.append(prompt)
+        return {"passed": True, "rationale": "ok", "unsupported_claims": [], "evidence_gap": False}
+
+    with patch("app.agent_runner.tool_registry.get_tool_definitions", return_value=tool_defs), \
+         patch("app.agent_runner.inference.select_tool_call", new_callable=AsyncMock,
+               side_effect=[selected, {"finish": True}]), \
+         patch("app.agent_runner.inference.answer_from_evidence", new_callable=AsyncMock,
+               return_value={"final_answer": "Unknown names raise ValueError."}), \
+         patch("app.agent_runner.tool_registry.execute_tool", new_callable=AsyncMock,
+               return_value=ToolResult(ok=True, data=body)), \
+         patch("app.agent_runner._preflight_memory", new_callable=AsyncMock, return_value=""), \
+         patch("app.agent_runner.inference.verify_agent_answer", side_effect=capture_verify):
+        result = await run_agent("What happens for unknown names?", tools=["read_file"], max_iterations=3)
+
+    assert result.verification["passed"] is True
+    assert "raise ValueError('Unsupported inference provider')" in captured[0]
+    assert '"file": "owner/repo/factory.py"' in captured[0]
+    assert "evidence" not in result.tool_calls_made[0]
+    assert len(result.tool_calls_made[0]["result"]) == 300
 
 
 @pytest.mark.asyncio
@@ -478,30 +538,6 @@ async def test_run_agent_synthesizes_before_final_iteration_tool_selection():
     assert len(result.tool_calls_made) == 1
     mock_answer.assert_awaited_once()
     mock_select.assert_awaited_once()
-
-
-@pytest.mark.asyncio
-async def test_run_agent_rejects_tool_intent_structured_final_answer():
-    """A model saying it needs a tool is not treated as a final answer."""
-    tools = [{"type": "function", "function": {"name": "read_file", "parameters": {"type": "object"}}}]
-    selections = [
-        {"final_answer": "We need to read rest of file."},
-        {"function": {"name": "read_file", "arguments": {"file": "owner/repo/README.md"}}},
-        {"final_answer": "The README starts with # context-engine."},
-    ]
-
-    with patch("app.agent_runner.tool_registry.get_tool_definitions", return_value=tools), \
-         patch("app.agent_runner.inference.select_tool_call", new_callable=AsyncMock,
-               side_effect=selections) as mock_select, \
-         patch("app.agent_runner.tool_registry.execute_tool", new_callable=AsyncMock,
-               return_value=ToolResult(ok=True, data="# context-engine")), \
-         patch("app.agent_runner._verify_answer", new_callable=AsyncMock,
-               return_value={"passed": True}):
-        result = await run_agent("Read README", tools=["read_file"], max_iterations=3)
-
-    assert result.stopped_reason == "final_answer"
-    assert result.final_answer == "The README starts with # context-engine."
-    assert mock_select.await_count == 3
 
 
 @pytest.mark.asyncio
@@ -925,6 +961,37 @@ async def test_run_agent_verification_failed_when_repair_also_fails():
 
 
 @pytest.mark.asyncio
+async def test_run_agent_does_not_reverify_when_repair_pass_errors():
+    """A repair pass that ends in a model error has no new answer to verify."""
+    first_final = {"role": "assistant", "content": "Bad answer.", "tool_calls": []}
+    fail_verif = {"passed": False, "rationale": "No evidence.", "unsupported_claims": ["claim X"]}
+
+    with patch("app.agent_runner.inference.chat_with_tools", new_callable=AsyncMock) as mock_chat, \
+         patch("app.agent_runner.tool_registry.get_tool_definitions", return_value=[]), \
+         patch("app.agent_runner._preflight_memory", new_callable=AsyncMock, return_value=""), \
+         patch("app.agent_runner._verify_answer", new_callable=AsyncMock,
+               return_value=fail_verif) as mock_verify:
+        mock_chat.side_effect = [first_final, {"error": "timeout after 300s — model took too long"}]
+
+        result = await run_agent("Find routes", max_iterations=5)
+
+    assert mock_verify.await_count == 1
+    assert result.stopped_reason == "verification_failed"
+    assert "repaired" not in result.verification
+
+
+def test_synthesis_timeout_uses_call_limit_bounded_by_budget(monkeypatch):
+    import time as _time
+    from app.agent_runner import _synthesis_timeout
+    monkeypatch.setattr(config, "OLLAMA_AGENT_CALL_TIMEOUT", 300.0)
+    now = _time.monotonic()
+
+    assert _synthesis_timeout(now, budget=900.0) == pytest.approx(300.0, abs=1)
+    assert _synthesis_timeout(now - 850, budget=900.0) == pytest.approx(50.0, abs=1)
+    assert _synthesis_timeout(now - 1000, budget=900.0) == 0.0
+
+
+@pytest.mark.asyncio
 async def test_run_agent_verifier_outage_returns_diagnostic_not_candidate_answer():
     final_msg = {"role": "assistant", "content": "Invented conclusion.", "tool_calls": []}
 
@@ -991,3 +1058,213 @@ async def test_run_agent_repair_prompt_injected_as_user_message():
     repair_user_msgs = [m for m in user_msgs if "flagged" in m.get("content", "")]
     assert len(repair_user_msgs) == 1
     assert "missing claim" in repair_user_msgs[0]["content"]
+
+
+# ── _verifier_evidence_block ──────────────────────────────────────────────────
+
+def test_verifier_evidence_prefers_stored_evidence_over_preview():
+    block = _verifier_evidence_block([
+        {"name": "read_file", "arguments": {"file": "a.py"}, "result": "short", "evidence": "short and the rest"},
+    ])
+
+    assert "short and the rest" in block
+    assert '{"file": "a.py"}' in block
+
+
+def test_verifier_evidence_keeps_newest_calls_within_budget(monkeypatch):
+    monkeypatch.setattr(config, "AGENT_EVIDENCE_MAX_CHARS", 120)
+    calls = [
+        {"name": "grep", "arguments": {}, "result": "old " * 20},
+        {"name": "read_file", "arguments": {}, "result": "new " * 20},
+    ]
+
+    block = _verifier_evidence_block(calls)
+
+    assert "new new" in block
+    assert "old old" not in block
+    assert block.startswith("[1 earlier tool result(s) omitted]")
+
+
+def test_verifier_evidence_truncates_a_single_oversized_result(monkeypatch):
+    monkeypatch.setattr(config, "AGENT_EVIDENCE_MAX_CHARS", 50)
+
+    block = _verifier_evidence_block([{"name": "read_file", "arguments": {}, "result": "y" * 500}])
+
+    assert block.endswith("[truncated]")
+    assert len(block) < 100
+
+
+def test_verifier_evidence_reports_no_calls():
+    assert _verifier_evidence_block([]) == "(no tool calls were made)"
+
+
+@pytest.mark.asyncio
+async def test_run_agent_model_override_reaches_primary_selection():
+    tool_defs = [{"type": "function", "function": {"name": "read_file", "parameters": {"type": "object"}}}]
+    selected = {"function": {"name": "read_file", "arguments": {"file": "owner/repo/a.py"}}}
+
+    with patch("app.agent_runner.tool_registry.get_tool_definitions", return_value=tool_defs), \
+         patch("app.agent_runner.inference.select_tool_call", new_callable=AsyncMock,
+               side_effect=[selected, {"finish": True}]) as mock_select, \
+         patch("app.agent_runner.inference.answer_from_evidence", new_callable=AsyncMock,
+               return_value={"final_answer": "done"}), \
+         patch("app.agent_runner.tool_registry.execute_tool", new_callable=AsyncMock,
+               return_value=ToolResult(ok=True, data="body")), \
+         patch("app.agent_runner._preflight_memory", new_callable=AsyncMock, return_value=""), \
+         patch("app.agent_runner._verify_answer", new_callable=AsyncMock, return_value={"passed": True}):
+        await run_agent("Read a.py", tools=["read_file"], max_iterations=3, model="override-model")
+
+    assert all(call.kwargs["model"] == "override-model" for call in mock_select.await_args_list)
+
+
+@pytest.mark.asyncio
+async def test_run_agent_does_not_repeat_a_failed_tool_call():
+    tool_defs = [{"type": "function", "function": {"name": "read_file", "parameters": {"type": "object"}}}]
+    wrong = {"function": {"name": "read_file", "arguments": {"file": "owner/repo/app/mcp.py"}}}
+    right = {"function": {"name": "read_file", "arguments": {"file": "owner/repo/mcp.py"}}}
+    not_found = ToolResult(ok=False, data="file not found: 'owner/repo/app/mcp.py'",
+                           error_type="needs_confirmation", retryable=True,
+                           candidates=["owner/repo/mcp.py"])
+
+    with patch("app.agent_runner.tool_registry.get_tool_definitions", return_value=tool_defs), \
+         patch("app.agent_runner.inference.select_tool_call", new_callable=AsyncMock,
+               side_effect=[wrong, wrong, right, {"finish": True}]), \
+         patch("app.agent_runner.inference.answer_from_evidence", new_callable=AsyncMock,
+               return_value={"final_answer": "RUN_TIMEOUT defaults to 900."}), \
+         patch("app.agent_runner.tool_registry.execute_tool", new_callable=AsyncMock,
+               side_effect=[not_found, ToolResult(ok=True, data="RUN_TIMEOUT = 900")]) as mock_exec, \
+         patch("app.agent_runner._preflight_memory", new_callable=AsyncMock, return_value=""), \
+         patch("app.agent_runner._verify_answer", new_callable=AsyncMock, return_value={"passed": True}):
+        result = await run_agent("Find the run timeout", tools=["read_file"], max_iterations=5)
+
+    assert mock_exec.await_count == 2
+    assert result.stopped_reason == "final_answer"
+    nudges = [m["content"] for m in result.message_history if m.get("role") == "user"]
+    assert any("already ran and returned" in n and "owner/repo/mcp.py" in n for n in nudges)
+
+
+@pytest.mark.asyncio
+async def test_verify_answer_retries_with_less_evidence_after_overflow():
+    prompts = []
+
+    async def verifier(prompt, timeout=None):
+        prompts.append(prompt)
+        if len(prompts) == 1:
+            return {"error": "400 — request (6000 tokens) exceeds the available context size (4096 tokens)"}
+        return {"passed": True, "rationale": "ok", "unsupported_claims": [], "evidence_gap": False}
+
+    calls = [{"name": "read_file", "arguments": {"file": f"f{n}.py"}, "result": "r", "evidence": "z" * 2500}
+             for n in range(5)]
+    with patch("app.agent_runner.inference.verify_agent_answer", side_effect=verifier):
+        result = await _verify_answer("task", "answer", calls, {})
+
+    assert result["passed"] is True
+    assert len(prompts) == 2 and len(prompts[1]) < len(prompts[0])
+
+
+@pytest.mark.asyncio
+async def test_repair_pass_does_not_rerun_a_search_from_the_first_pass():
+    tool_defs = [{"type": "function", "function": {"name": "find_in_code", "parameters": {"type": "object"}}}]
+    search = {"function": {"name": "find_in_code", "arguments": {"query": "path traversal guard"}}}
+    answers = iter(["First answer.", "Repaired answer."])
+
+    async def answer(*args, **kwargs):
+        return {"final_answer": next(answers)}
+
+    verdicts = iter([
+        {"passed": False, "rationale": "gap", "unsupported_claims": ["x"], "evidence_gap": True},
+        {"passed": True, "rationale": "ok", "unsupported_claims": [], "evidence_gap": False},
+    ])
+
+    async def verify(*args, **kwargs):
+        return next(verdicts)
+
+    with patch("app.agent_runner.tool_registry.get_tool_definitions", return_value=tool_defs), \
+         patch("app.agent_runner.inference.select_tool_call", new_callable=AsyncMock,
+               side_effect=[search, {"finish": True}, search]), \
+         patch("app.agent_runner.inference.answer_from_evidence", side_effect=answer), \
+         patch("app.agent_runner.tool_registry.execute_tool", new_callable=AsyncMock,
+               return_value=ToolResult(ok=True, data="repo_reader.py:56 (in safe_resolve, line 53)")) as mock_exec, \
+         patch("app.agent_runner._preflight_memory", new_callable=AsyncMock, return_value=""), \
+         patch("app.agent_runner._verify_answer", side_effect=verify):
+        result = await run_agent("Find the guard", tools=["find_in_code"], max_iterations=4)
+
+    assert mock_exec.await_count == 1
+    assert result.final_answer == "Repaired answer."
+    assert result.stopped_reason == "final_answer"
+
+
+@pytest.mark.asyncio
+async def test_verifier_prompt_treats_goal_premises_as_given():
+    captured = []
+
+    async def capture(prompt, timeout=None):
+        captured.append(prompt)
+        return {"passed": True, "rationale": "", "unsupported_claims": [], "evidence_gap": False}
+
+    with patch("app.agent_runner.inference.verify_agent_answer", side_effect=capture):
+        await _verify_answer("task", "answer", [], {})
+
+    assert "Treat facts stated in the GOAL as given" in captured[0]
+    assert "names a different setting, function, or file" in captured[0]
+
+
+@pytest.mark.asyncio
+async def test_model_error_after_evidence_still_answers_from_that_evidence():
+    tool_defs = [{"type": "function", "function": {"name": "read_file", "parameters": {"type": "object"}}}]
+    selected = {"function": {"name": "read_file", "arguments": {"file": "owner/repo/a.py"}}}
+
+    with patch("app.agent_runner.tool_registry.get_tool_definitions", return_value=tool_defs), \
+         patch("app.agent_runner.inference.select_tool_call", new_callable=AsyncMock,
+               side_effect=[selected, {"error": "500 Internal Server Error"}]), \
+         patch("app.agent_runner.inference.chat_with_tools", new_callable=AsyncMock,
+               return_value={"error": "500 Internal Server Error"}), \
+         patch("app.agent_runner.inference.answer_from_evidence", new_callable=AsyncMock,
+               return_value={"final_answer": "a.py defines X."}), \
+         patch("app.agent_runner.tool_registry.execute_tool", new_callable=AsyncMock,
+               return_value=ToolResult(ok=True, data="X = 1")), \
+         patch("app.agent_runner._preflight_memory", new_callable=AsyncMock, return_value=""), \
+         patch("app.agent_runner._verify_answer", new_callable=AsyncMock, return_value={"passed": True}):
+        result = await run_agent("What does a.py define?", tools=["read_file"], max_iterations=4)
+
+    assert result.stopped_reason == "final_answer"
+    assert result.final_answer == "a.py defines X."
+
+
+@pytest.mark.asyncio
+async def test_model_error_without_evidence_still_stops():
+    with patch("app.agent_runner.tool_registry.get_tool_definitions", return_value=[]), \
+         patch("app.agent_runner.inference.chat_with_tools", new_callable=AsyncMock,
+               return_value={"error": "500 Internal Server Error"}), \
+         patch("app.agent_runner._preflight_memory", new_callable=AsyncMock, return_value=""):
+        result = await run_agent("Anything", max_iterations=2)
+
+    assert result.stopped_reason == "model_error"
+
+
+@pytest.mark.asyncio
+async def test_second_repeat_of_a_failed_call_answers_from_evidence():
+    tool_defs = [{"type": "function", "function": {"name": "read_file", "parameters": {"type": "object"}}},
+                 {"type": "function", "function": {"name": "scan_directory", "parameters": {"type": "object"}}}]
+    good = {"function": {"name": "read_file", "arguments": {"file": "owner/repo/mcp.py"}}}
+    dead = {"function": {"name": "scan_directory", "arguments": {"path": "owner/repo/missing"}}}
+
+    async def execute(name, arguments, allowed_scopes=None):
+        if name == "read_file":
+            return ToolResult(ok=True, data="RUN_TIMEOUT = 900")
+        return ToolResult(ok=False, data="path not found", error_type="needs_confirmation")
+
+    with patch("app.agent_runner.tool_registry.get_tool_definitions", return_value=tool_defs), \
+         patch("app.agent_runner.inference.select_tool_call", new_callable=AsyncMock,
+               side_effect=[good, dead, dead, dead, dead]) as mock_select, \
+         patch("app.agent_runner.inference.answer_from_evidence", new_callable=AsyncMock,
+               return_value={"final_answer": "RUN_TIMEOUT defaults to 900."}), \
+         patch("app.agent_runner.tool_registry.execute_tool", side_effect=execute), \
+         patch("app.agent_runner._preflight_memory", new_callable=AsyncMock, return_value=""), \
+         patch("app.agent_runner._verify_answer", new_callable=AsyncMock, return_value={"passed": True}):
+        result = await run_agent("Find the run timeout", tools=["read_file", "scan_directory"], max_iterations=10)
+
+    assert result.stopped_reason == "final_answer"
+    assert result.final_answer == "RUN_TIMEOUT defaults to 900."
+    assert result.iterations == 4
+    assert mock_select.await_count == 4

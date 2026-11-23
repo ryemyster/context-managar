@@ -7,6 +7,21 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+source "$ROOT/scripts/lib/env.sh"
+source "$ROOT/scripts/lib/launchd.sh"
+
+# Adapter settings (CONTEXT_ENGINE_MCP_*): shell env wins, then the repository
+# .env, then the defaults below. Only these keys are read; the REST service's
+# secrets never enter this plist.
+if [[ -f "$ROOT/.env" ]]; then
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    parsed="$(parse_dotenv_line "$line")" || continue
+    key="${parsed%%=*}"
+    if [[ "$key" == CONTEXT_ENGINE_MCP_* && -z "${!key:-}" ]]; then
+      export "$parsed"
+    fi
+  done < "$ROOT/.env"
+fi
 
 LABEL="life.ascendvent.context-engine-mcp"
 PLIST="$HOME/Library/LaunchAgents/${LABEL}.plist"
@@ -54,6 +69,9 @@ if [[ ! -d "$VENV" ]]; then
   "$PYTHON_BIN" -m venv "$VENV"
 fi
 
+# The MCP adapter imports the REST application's tool registry and models, so
+# it also needs the shared application dependencies (not only the MCP SDK).
+"$PYTHON" -m pip install -q -r "$ROOT/context-engine/requirements.txt"
 "$PYTHON" -m pip install -q -r "$ROOT/context-engine/requirements-mcp.txt"
 
 mkdir -p "$(dirname "$PLIST")" "$(dirname "$LOG")"
@@ -115,12 +133,11 @@ cat > "$PLIST" <<PLIST
 PLIST
 
 plutil -lint "$PLIST"
-launchctl bootout "gui/$(id -u)/${LABEL}" 2>/dev/null || true
-launchctl bootstrap "gui/$(id -u)" "$PLIST"
+launchd_reload "$LABEL" "$PLIST"
 launchctl kickstart -k "gui/$(id -u)/${LABEL}"
 
 for _ in $(seq 1 20); do
-  if curl -sS --max-time 2 \
+  if curl -s --max-time 2 \
     -H 'Content-Type: application/json' \
     -H 'Accept: application/json, text/event-stream' \
     -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"install-check","version":"1.0"}}}' \

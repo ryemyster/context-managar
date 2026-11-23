@@ -91,12 +91,17 @@ Install or restart the service:
 bash scripts/install-mcp.sh
 ```
 
-Register its URL:
+Register its URL with a tool timeout (milliseconds) longer than
+`CONTEXT_ENGINE_MCP_RUN_TIMEOUT`. Without one, `investigate_codebase` calls were
+observed to fail at about 60 seconds while the agent was still working:
 
 ```bash
-claude mcp add --scope user --transport http \
-  context-engine http://127.0.0.1:8089/mcp
+claude mcp add-json --scope user context-engine \
+  '{"type":"http","url":"http://127.0.0.1:8089/mcp","timeout":1500000}'
 ```
+
+Claude Code moves MCP calls that run longer than two minutes to a background
+task, so a long timeout does not block the session.
 
 For project-scoped configuration, adapt
 [`config/claude-code.mcp.json.example`](../config/claude-code.mcp.json.example)
@@ -114,6 +119,10 @@ claude mcp get context-engine
 codex mcp add context-engine --url http://127.0.0.1:8089/mcp
 ```
 
+Then set `tool_timeout_sec` under `[mcp_servers.context-engine]` in
+`~/.codex/config.toml` to a value longer than `CONTEXT_ENGINE_MCP_RUN_TIMEOUT`
+(for example `tool_timeout_sec = 1500`).
+
 Alternatively, adapt
 [`config/codex.config.toml.example`](../config/codex.config.toml.example) into
 `~/.codex/config.toml` or the trusted project's `.codex/config.toml`.
@@ -126,7 +135,11 @@ codex mcp get context-engine
 
 ## Environment
 
-The MCP launchd service accepts:
+The MCP launchd service accepts the variables below. `scripts/install-mcp.sh`
+reads `CONTEXT_ENGINE_MCP_*` from the repository `.env` (a value exported in the
+shell overrides it); re-run the installer after changing them. See the Timeouts
+section of `.env.example` for how these limits must nest with the agent and
+client timeouts.
 
 | Variable | Default | Purpose |
 |---|---|---|
@@ -157,6 +170,11 @@ active LLM conversation.
 | `auto` | Default. Return inline for small responses; write and return an artifact reference when a large-result payload exceeds `MCP_INLINE_LIMIT`. |
 | `summary` | Always write the full payload to an MCP artifact record and return `artifact_id`, `artifact_path`, `artifact_type`, `summary`, `token_estimate`, and metadata. |
 | `inline` | Preserve the old behavior and return the full REST payload directly. |
+
+For `investigate_codebase`, the reference `summary` starts with the run status
+and tool-call count, followed by the agent's answer with its line breaks intact
+(up to `MCP_INLINE_LIMIT` characters). Longer answers end with a truncation
+marker; the full run is at `artifact_path`.
 
 ## Example Calls
 

@@ -13,6 +13,17 @@ from .search_worker import extract_imports
 from .inference import inference
 from .logger import log
 
+# Constrains the model's JSON so it always parses; mirrors the prompt below.
+_SCAN_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "summary": {"type": "string"},
+        "patterns": {"type": "array", "items": {"type": "string"}, "maxItems": 6},
+    },
+    "required": ["summary", "patterns"],
+    "additionalProperties": False,
+}
+
 
 async def scan_directory(path: str = "") -> dict:
     """
@@ -58,7 +69,7 @@ Code: {snippet_block}
 Respond with exactly this structure:
 {{"summary":"2-3 sentences on what this code does","patterns":["pattern1","pattern2"]}}"""
 
-    raw = await inference.generate(prompt)
+    raw = await inference.generate(prompt, response_schema=_SCAN_SCHEMA)
     parsed = inference.parse_json_response(raw)
 
     summary  = parsed.get("summary",  raw[:300] if not parsed else "Could not parse model output")

@@ -53,6 +53,20 @@ from ..response_shaper import limits_for, reference, read_response, shaped_respo
 
 router = APIRouter()
 
+# Constrains the /summarize JSON so it always parses; mirrors the prompt in summarize().
+# maxItems keeps the reply inside the output cap (Ollama enforces it).
+_SUMMARY_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "purpose": {"type": "string"},
+        "dependencies": {"type": "array", "items": {"type": "string"}, "maxItems": 15},
+        "risks": {"type": "array", "items": {"type": "string"}, "maxItems": 5},
+        "architectural_notes": {"type": "array", "items": {"type": "string"}, "maxItems": 5},
+    },
+    "required": ["purpose", "dependencies", "risks", "architectural_notes"],
+    "additionalProperties": False,
+}
+
 
 def _context_note_markdown(req: StoreContextNoteRequest, artifact_id: str) -> str:
     tags = ", ".join(req.tags) if req.tags else "none"
@@ -389,7 +403,7 @@ File: {req.file}
 Respond with exactly this structure:
 {{"purpose":"one sentence: what this file does","dependencies":["dep1","dep2"],"risks":["risk1"],"architectural_notes":["note1"]}}"""
 
-    raw    = await inference.generate(prompt)
+    raw    = await inference.generate(prompt, response_schema=_SUMMARY_SCHEMA)
     parsed = inference.parse_json_response(raw)
 
     purpose    = parsed.get("purpose",               raw[:300] if not parsed else "")

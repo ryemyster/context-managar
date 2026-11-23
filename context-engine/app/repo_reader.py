@@ -5,6 +5,7 @@ All path operations go through safe_resolve().
 No writes. No follows outside REPO_ROOT.
 """
 
+import os
 from pathlib import Path
 from fastapi import HTTPException
 from . import config
@@ -61,6 +62,13 @@ def safe_resolve(rel_path: str) -> Path:
             status_code=400,
             detail=f"Path traversal rejected: {rel_path!r}"
         )
+    if p.name in config.NEVER_INDEX_FILES:
+        # Secret files (.env*) were only excluded from directory walks, so a
+        # direct read_file, /read or /summarize could still return them.
+        raise HTTPException(
+            status_code=403,
+            detail=f"Secret file is not readable: {rel_path!r}"
+        )
     return p
 
 
@@ -92,18 +100,31 @@ def walk_repo(base: Path, extensions: set[str] | None = None) -> list[Path]:
     Respects CODE_EXTENSIONS filter unless overridden.
     """
     ext_filter = extensions or config.CODE_EXTENSIONS
+    if base.is_file():
+        # A file path is a one-file scope. rglob() on a file yields nothing, which
+        # made scan/grep/find report "no matches" for a file that does match.
+        # The same filters apply, so naming a file exposes nothing new.
+        keep = base.suffix in ext_filter and not should_skip(base) and not is_never_index(base)
+        return [base] if keep else []
     results: list[Path] = []
-    try:
-        for item in sorted(base.rglob("*")):
+
+    def _denied(error: OSError) -> None:
+        log.debug("walk permission denied base=%s: %s", base, error)
+
+    # Prune SKIP_DIRS while walking; rglob() descended into node_modules, .git
+    # and virtualenvs and filtered afterwards, which dominated full-tree scans.
+    for root, dirnames, filenames in os.walk(base, onerror=_denied):
+        dirnames[:] = [name for name in dirnames if name not in config.SKIP_DIRS]
+        for name in filenames:
+            item = Path(root) / name
             if (
-                item.is_file()
-                and item.suffix in ext_filter
+                item.suffix in ext_filter
                 and not should_skip(item)
                 and not is_never_index(item)
+                and item.is_file()
             ):
                 results.append(item)
-    except PermissionError as e:
-        log.debug("walk permission denied base=%s: %s", base, e)
+    results.sort()
     return results
 
 

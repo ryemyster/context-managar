@@ -12,6 +12,7 @@ class GenerationRequest:
     temperature: float = 0.1
     max_tokens: int = 400
     context_window: int | None = None
+    response_schema: dict[str, Any] | None = None
     extra: dict[str, Any] = field(default_factory=dict)
 
 

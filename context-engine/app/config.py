@@ -15,6 +15,17 @@ def _clean_env_path(value: str) -> str:
     return cleaned
 
 
+def _resolve_outside_repo(raw_value: str, repo_root: Path, name: str) -> Path:
+    path = Path(_clean_env_path(raw_value)).expanduser().resolve()
+    resolved_repo = repo_root.resolve()
+    if path == resolved_repo or path.is_relative_to(resolved_repo):
+        raise RuntimeError(
+            f"{name} must be outside REPO_ROOT; generated artifacts would "
+            f"pollute repository scans: {name}={path} REPO_ROOT={resolved_repo}"
+        )
+    return path
+
+
 def resolve_output_dir(raw_value: str, repo_root: Path) -> Path:
     """
     Resolve OUTPUT_DIR and reject paths inside REPO_ROOT.
@@ -22,14 +33,17 @@ def resolve_output_dir(raw_value: str, repo_root: Path) -> Path:
     Artifacts are generated retrieval outputs. If they land inside the repo tree,
     future scans and indexes can ingest generated artifacts as source context.
     """
-    output_dir = Path(_clean_env_path(raw_value)).expanduser().resolve()
-    resolved_repo = repo_root.resolve()
-    if output_dir == resolved_repo or output_dir.is_relative_to(resolved_repo):
-        raise RuntimeError(
-            "OUTPUT_DIR must be outside REPO_ROOT; generated artifacts would "
-            f"pollute repository scans: OUTPUT_DIR={output_dir} REPO_ROOT={resolved_repo}"
-        )
-    return output_dir
+    return _resolve_outside_repo(raw_value, repo_root, "OUTPUT_DIR")
+
+
+def default_metrics_db_path(output_dir: Path) -> Path:
+    """
+    Metrics live beside the artifacts dir, not inside it: artifact eviction
+    deletes top-level files there, and metrics history is not expendable.
+    """
+    parent = output_dir.parent
+    base = output_dir if parent == Path(output_dir.anchor) else parent
+    return base / "metrics" / "metrics.sqlite3"
 
 # ── Ollama ─────────────────────────────────────────────────────────────────────
 OLLAMA_HOST         = os.getenv("OLLAMA_HOST",         "http://founderos-ollama:11434")
@@ -41,13 +55,16 @@ OLLAMA_AGENT_SELECT_MODEL = os.getenv("OLLAMA_AGENT_SELECT_MODEL", OLLAMA_MODEL)
 OLLAMA_AGENT_VERIFY_MODEL = os.getenv("OLLAMA_AGENT_VERIFY_MODEL", OLLAMA_MODEL)
 OLLAMA_EMBED_MODEL  = os.getenv("OLLAMA_EMBED_MODEL",  "nomic-embed-text")
 
-# Inference timeouts — set to benchmark max × 1.1 (upper bound + 10% headroom)
-# Benchmarked on Apple Silicon M-series, local Ollama, extended timeout runs
-OLLAMA_TIMEOUT        = 150.0   # qwen2.5-coder:3b max observed 122.8s × 1.1 = 135s → 150s
-OLLAMA_REASON_TIMEOUT = 600.0   # qwen3.5:9b max observed 519.3s × 1.1 = 571s → 600s
-OLLAMA_ARCH_TIMEOUT   = float(os.getenv("OLLAMA_ARCH_TIMEOUT", "650.0"))  # qwen3:4b max observed 562.6s × 1.1 = 619s → 650s
+# Inference timeouts (seconds) — defaults are benchmark max × 1.1 for the original
+# model set (Apple Silicon M-series, local Ollama). Re-measure with
+# scripts/bench-inference.py and override in .env after changing models.
+OLLAMA_TIMEOUT        = float(os.getenv("OLLAMA_TIMEOUT",        "150.0"))  # fast role per call; qwen2.5-coder:3b max observed 122.8s × 1.1 → 150s
+OLLAMA_REASON_TIMEOUT = float(os.getenv("OLLAMA_REASON_TIMEOUT", "600.0"))  # reasoning role per call; qwen3.5:9b max observed 519.3s × 1.1 → 600s
+OLLAMA_ARCH_TIMEOUT   = float(os.getenv("OLLAMA_ARCH_TIMEOUT",   "650.0"))  # qwen3:4b max observed 562.6s × 1.1 = 619s → 650s
+OLLAMA_EMBED_TIMEOUT  = float(os.getenv("OLLAMA_EMBED_TIMEOUT",  "90.0"))   # per embedding request (/index, /vector-search, /context)
 OLLAMA_NUM_CTX        = int(os.getenv("OLLAMA_NUM_CTX", "32768"))
 OLLAMA_NUM_PREDICT    = 400     # max output tokens for code model
+OLLAMA_JSON_NUM_PREDICT = int(os.getenv("OLLAMA_JSON_NUM_PREDICT", "800"))  # schema-constrained JSON replies (/summarize /scan /context); 400 cut a 9b model's JSON mid-object
 OLLAMA_REASON_PREDICT = 1024    # reasoning model needs room for chain-of-thought
 
 # Agentic loop settings — tuned for qwen3:4b agent model (select/verify stay on 3b fast path)
@@ -57,9 +74,11 @@ OLLAMA_AGENT_SELECT_TIMEOUT = float(os.getenv("OLLAMA_AGENT_SELECT_TIMEOUT", "45
 OLLAMA_AGENT_MEMORY_TIMEOUT = float(os.getenv("OLLAMA_AGENT_MEMORY_TIMEOUT", "10.0"))   # memory is useful but must not block the agent
 OLLAMA_AGENT_VERIFY_TIMEOUT = float(os.getenv("OLLAMA_AGENT_VERIFY_TIMEOUT", "60.0"))   # verification degrades gracefully when reasoning is slow
 OLLAMA_AGENT_NUM_PREDICT    = int(os.getenv("OLLAMA_AGENT_NUM_PREDICT",      "400"))    # bound each tool-selection/final-answer response
+OLLAMA_AGENT_VERIFY_NUM_PREDICT = int(os.getenv("OLLAMA_AGENT_VERIFY_NUM_PREDICT", "400"))  # verifier JSON output; 200 cut off a 9b model's rationale
 AGENT_MAX_ITERATIONS        = int(os.getenv("AGENT_MAX_ITERATIONS",          "10"))     # max think→act cycles before forced stop
 AGENT_MAX_REPAIR_ITERATIONS = int(os.getenv("AGENT_MAX_REPAIR_ITERATIONS",   "3"))      # max tool cycles in the single repair pass after a failed verification
 AGENT_TOOL_RESULT_MAX_CHARS = int(os.getenv("AGENT_TOOL_RESULT_MAX_CHARS",   "3000"))   # truncate tool results to protect context window
+AGENT_EVIDENCE_MAX_CHARS    = int(os.getenv("AGENT_EVIDENCE_MAX_CHARS",      "12000"))  # tool evidence shown to the answer and verifier steps, newest calls first
 
 # ── Paths ──────────────────────────────────────────────────────────────────────
 REPO_ROOT  = Path(_clean_env_path(os.getenv("REPO_ROOT", "/repo"))).expanduser().resolve()
@@ -102,12 +121,31 @@ LOG_FORMAT = os.getenv("LOG_FORMAT", "text").lower()   # "text" or "json"
 
 SLOW_REQUEST_MS = int(os.getenv("SLOW_REQUEST_MS", "5000"))
 
+# ── Metrics persistence + stats dashboard ──────────────────────────────────────
+# REST and MCP append metric samples to a local SQLite file; the stats dashboard
+# (stats_server.py, 127.0.0.1:9333) charts them across restarts.
+METRICS_PERSIST        = os.getenv("METRICS_PERSIST", "true").strip().lower() not in {"0", "false", "no", "off"}
+METRICS_DB_PATH        = _resolve_outside_repo(
+    os.getenv("METRICS_DB_PATH", str(default_metrics_db_path(OUTPUT_DIR))), REPO_ROOT, "METRICS_DB_PATH"
+)
+METRICS_RETENTION_DAYS = int(os.getenv("METRICS_RETENTION_DAYS", "90"))   # 0 = keep forever
+
+STATS_HOST                 = os.getenv("STATS_HOST", "127.0.0.1")
+STATS_PORT                 = int(os.getenv("STATS_PORT", "9333"))
+STATS_POLL_INTERVAL_S      = float(os.getenv("STATS_POLL_INTERVAL_S", "60"))    # /healthcheck + MCP reachability
+STATS_DEEP_POLL_INTERVAL_S = float(os.getenv("STATS_DEEP_POLL_INTERVAL_S", "300"))  # full /health (embeds + vector probe)
+STATS_REST_URL             = os.getenv("STATS_REST_URL", "http://127.0.0.1:8088").rstrip("/")
+STATS_MCP_URL              = os.getenv("STATS_MCP_URL", "http://127.0.0.1:8089/mcp").rstrip("/")
+STATS_LOG_DIR              = Path(_clean_env_path(os.getenv("STATS_LOG_DIR", "~/Library/Logs"))).expanduser()
+
 # ── Skip / filter rules ────────────────────────────────────────────────────────
 SKIP_DIRS: set[str] = {
     "node_modules", ".next", ".git", "dist", "build",
     "coverage", ".turbo", ".vercel", ".netlify",
     "__pycache__", ".cache", ".pytest_cache",
     "venv", ".venv", ".mypy_cache", ".tsbuildinfo",
+    # Installed packages, whatever the virtualenv is named (.mcp-venv, env, ...)
+    "site-packages", "dist-packages", ".tox", ".nox", ".ruff_cache",
 }
 
 NEVER_INDEX_FILES: set[str] = {

@@ -77,10 +77,10 @@ proxy in front of uvicorn and require the API key on every non-health request.
 
 | Role | New env var | Legacy default | Used by |
 |------|-------------|----------------|---------|
-| Fast | `INFERENCE_FAST_MODEL` | `OLLAMA_MODEL` | `/context`, `/scan`, `/find`, `/summarize`, `/draft`, `/scaffold` |
+| Fast | `INFERENCE_FAST_MODEL` | `OLLAMA_MODEL` | `/context`, `/scan`, `/find`, `/summarize`, `/draft`, `/scaffold`, `/agents/run` answer writing |
 | Reasoning | `INFERENCE_REASONING_MODEL` | `OLLAMA_REASON_MODEL` | `/diff-summary` |
-| Agent | `INFERENCE_AGENT_MODEL` | `OLLAMA_AGENT_MODEL` | `/agents/run` structured selection and answer generation |
-| Selection fallback | `INFERENCE_SELECTION_MODEL` | `OLLAMA_AGENT_SELECT_MODEL` | `/agents/run` native tool-call fallback |
+| Agent | `INFERENCE_AGENT_MODEL` | `OLLAMA_AGENT_MODEL` | model label in `/agents/run` reports and health; default for chat calls that name no role |
+| Selection | `INFERENCE_SELECTION_MODEL` | `OLLAMA_AGENT_SELECT_MODEL` | `/agents/run` next-step selection (structured, with native tool-call fallback) |
 | Verification | `INFERENCE_VERIFICATION_MODEL` | `OLLAMA_AGENT_VERIFY_MODEL` | `/agents/run` evidence verification |
 | Embedding | `INFERENCE_EMBEDDING_MODEL` | `OLLAMA_EMBED_MODEL` | `/index`, `/vector-search`, `/context` |
 
@@ -116,6 +116,8 @@ native tool-call fallback.
 | GET | `/debug` | Model loaded, vector row count, output files, config, tips |
 | GET | `/setup` | Agent usage and integration playbook |
 | GET/POST | `/log-level` | Read or change the process log level |
+
+A separate stats dashboard runs at `http://localhost:9333` (`scripts/install-stats.sh`) and charts health, latency, indexing, usage, agent-run impact, and storage over time. See [Operations](docs/OPERATIONS.md#stats-dashboard).
 
 ### Agent delegation (async/poll pattern)
 

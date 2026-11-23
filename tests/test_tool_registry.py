@@ -277,8 +277,53 @@ async def test_read_file_offset_and_limit():
         result = await execute_tool("read_file", {"file": "owner/repo/app.py", "offset": 5, "limit": 3})
     assert result.ok is True
     lines = result.data.splitlines()
-    assert lines[0] == "line5"
-    assert len(lines) == 3
+    assert lines[0] == "    5\tline5"
+    assert lines[2] == "    7\tline7"
+    assert lines[3] == "...[showing lines 5-7 of 20; call read_file with offset=8 to continue]"
+    assert len(lines) == 4
+
+
+@pytest.mark.asyncio
+async def test_read_file_numbers_lines_and_stops_at_result_limit(monkeypatch):
+    monkeypatch.setattr("app.tool_registry.config.AGENT_TOOL_RESULT_MAX_CHARS", 60)
+    content = "\n".join(f"line{i}" for i in range(1, 50))
+    fake_path = MagicMock(spec=Path)
+    fake_path.exists.return_value = True
+    with patch("app.tool_registry.safe_resolve", return_value=fake_path), \
+         patch("app.tool_registry._read_file", return_value=content):
+        result = await execute_tool("read_file", {"file": "owner/repo/app.py"})
+
+    lines = result.data.splitlines()
+    assert lines[0] == "    1\tline1"
+    assert lines[-1].startswith("...[showing lines 1-")
+    shown = int(lines[-1].split("-", 1)[1].split(" ", 1)[0])
+    assert f"offset={shown + 1}" in lines[-1]
+    assert len(lines) == shown + 1
+
+
+@pytest.mark.asyncio
+async def test_read_file_whole_small_file_has_no_footer():
+    fake_path = MagicMock(spec=Path)
+    fake_path.exists.return_value = True
+    with patch("app.tool_registry.safe_resolve", return_value=fake_path), \
+         patch("app.tool_registry._read_file", return_value="a\nb"):
+        result = await execute_tool("read_file", {"file": "owner/repo/app.py"})
+
+    assert result.data == "    1\ta\n    2\tb"
+
+
+@pytest.mark.asyncio
+async def test_read_file_cuts_a_single_oversized_line(monkeypatch):
+    monkeypatch.setattr("app.tool_registry.config.AGENT_TOOL_RESULT_MAX_CHARS", 40)
+    fake_path = MagicMock(spec=Path)
+    fake_path.exists.return_value = True
+    with patch("app.tool_registry.safe_resolve", return_value=fake_path), \
+         patch("app.tool_registry._read_file", return_value="x" * 500 + "\nnext"):
+        result = await execute_tool("read_file", {"file": "owner/repo/min.js"})
+
+    first, footer = result.data.splitlines()
+    assert first.endswith("...[line truncated]")
+    assert "offset=2" in footer
 
 
 @pytest.mark.asyncio
@@ -549,3 +594,36 @@ def test_serialize_tool_result_no_candidates_when_empty():
     result = ToolResult(ok=False, data="not found", error_type="not_found")
     serialized = _serialize_tool_result(result)
     assert "Candidates:" not in serialized
+
+
+@pytest.mark.asyncio
+async def test_scan_directory_on_a_file_lists_it_and_points_to_read_file():
+    fake_path = MagicMock(spec=Path)
+    fake_path.exists.return_value = True
+    fake_path.is_file.return_value = True
+    with patch("app.tool_registry.safe_resolve", return_value=fake_path), \
+         patch("app.tool_registry.walk_repo", return_value=[fake_path]), \
+         patch("app.tool_registry.rel_path", return_value="owner/repo/f.py"):
+        result = await execute_tool("scan_directory", {"path": "owner/repo/f.py"})
+
+    assert result.ok is True
+    assert '"owner/repo/f.py"' in result.data
+    assert "call read_file" in result.data
+
+
+def test_find_candidates_prefers_same_name_elsewhere_in_repo(monkeypatch, tmp_path):
+    from app import config
+
+    monkeypatch.setattr(config, "REPO_ROOT", tmp_path)
+    repo = tmp_path / "owner" / "repo"
+    (repo / "engine" / "app").mkdir(parents=True)
+    (repo / "engine" / "mcp_server.py").write_text("x")
+    (repo / "engine" / "app" / "main.py").write_text("x")
+    (repo / "engine" / "app" / "__pycache__").mkdir()
+    (repo / "engine" / "app" / ".env").write_text("SECRET=1")
+
+    candidates = _find_candidates(repo / "engine" / "app" / "mcp_server.py", is_file=True)
+
+    assert candidates[0] == "owner/repo/engine/mcp_server.py"
+    assert "owner/repo/engine/app/main.py" in candidates
+    assert not any(c.endswith(("__pycache__", ".env")) for c in candidates)

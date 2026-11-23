@@ -8,6 +8,7 @@ This IS the context engine. Changes here affect every project that uses it as a 
 context-engine/
   mcp_server.py        — shared thin MCP → REST adapter; no agent business logic
   mcp_http_server.py   — persistent Streamable HTTP transport on :8089/mcp
+  stats_server.py      — local stats dashboard on 127.0.0.1:9333 (separate process)
   requirements-mcp.txt — isolated MCP service dependencies
   app/
     main.py            — all routes + /setup doc (update /setup when adding endpoints)
@@ -24,6 +25,10 @@ context-engine/
     route_extractor.py — /routes logic
     dependency_mapper.py — /dependencies logic
     repo_reader.py     — safe file reading + path guard (never bypass this)
+    metrics.py         — in-process rolling metrics for /health and /stats
+    metrics_sink.py    — persists metric samples + health checks to SQLite
+    stats_collector.py — dashboard aggregation (metrics DB + artifact store)
+    templates/stats_dashboard.html — dashboard UI (no external assets)
   .venv/               — Python venv (gitignored)
   requirements.txt     — pinned dependencies
 .env                   — env overrides (gitignored) — see .env.example
@@ -31,6 +36,7 @@ context-engine/
 supabase/migrations/   — SQL applied via db query --linked (not db push)
 scripts/               — shell wrappers for each endpoint
   install-mcp.sh       — install/restart the MCP launchd service
+  install-stats.sh     — install/restart the stats dashboard launchd service
 config/                — Claude Code and Codex MCP configuration examples
 docs/mcp-integration.md — MCP tools, installation, examples, and curl migration
 ```
@@ -40,9 +46,9 @@ docs/mcp-integration.md — MCP tools, installation, examples, and curl migratio
 | Role | Configuration | Used by |
 |------|---------------|---------|
 | Reasoning | `INFERENCE_REASONING_MODEL` | `/diff-summary` |
-| Agent | `INFERENCE_AGENT_MODEL` | `/agents/run` structured selection and answer generation |
-| Selection fallback / verification | `INFERENCE_SELECTION_MODEL` / `INFERENCE_VERIFICATION_MODEL` | `/agents/run` fallback tool calling and evidence verification |
-| Fast | `INFERENCE_FAST_MODEL` | `/context`, `/draft`, `/scaffold`, `/scan`, `/find`, `/summarize` |
+| Agent | `INFERENCE_AGENT_MODEL` | model label in `/agents/run` reports and health; default for chat calls that name no role |
+| Selection / verification | `INFERENCE_SELECTION_MODEL` / `INFERENCE_VERIFICATION_MODEL` | `/agents/run` next-step selection (structured, with native tool-call fallback) and evidence verification |
+| Fast | `INFERENCE_FAST_MODEL` | `/context`, `/draft`, `/scaffold`, `/scan`, `/find`, `/summarize`, and `/agents/run` answer writing |
 | Embedding | `INFERENCE_EMBEDDING_MODEL` | `/index`, `/vector-search`, `/context` |
 
 The `INFERENCE_*` values fall back to the existing `OLLAMA_*` variables.
@@ -63,6 +69,9 @@ Current deployment is native Python/uvicorn. REST binds `0.0.0.0:8088`. Plist:
 The MCP transport is a separate service:
 `~/Library/LaunchAgents/life.ascendvent.context-engine-mcp.plist`
 
+The stats dashboard (http://localhost:9333) is a third service:
+`~/Library/LaunchAgents/life.ascendvent.context-engine-stats.plist`
+
 Auto-starts on login, restarts on crash (KeepAlive=true).
 
 ```bash
@@ -77,6 +86,9 @@ launchctl load ~/Library/LaunchAgents/life.ascendvent.context-manager.plist
 
 # Install/restart MCP transport
 bash scripts/install-mcp.sh
+
+# Install/restart stats dashboard (after install-native.sh)
+bash scripts/install-stats.sh
 ```
 
 Use `bash scripts/install-native.sh` after Python or `.env` changes. The
@@ -85,12 +97,13 @@ the service; the application does not load `.env` itself.
 
 ## Logs
 
-Two services, two log files:
+Three services, three log files:
 
 | Service | Log file |
 |---|---|
 | REST API (`:8088`) | `~/Library/Logs/context-manager.log` |
 | MCP transport (`:8089/mcp`) | `~/Library/Logs/context-engine-mcp.log` |
+| Stats dashboard (`127.0.0.1:9333`) | `~/Library/Logs/context-engine-stats.log` |
 
 ```bash
 # Follow REST API live
@@ -324,7 +337,8 @@ curl -s -X POST http://localhost:8088/context \
 
 ## Hard rules
 
-- Never bypass `safe_resolve()` in `repo_reader.py` — it's the path traversal guard
+- Never bypass `safe_resolve()` in `repo_reader.py` — it's the path traversal guard,
+  and it refuses `NEVER_INDEX_FILES` (`.env*`) so secrets cannot be read by name
 - Never write to the repo — the engine is read-only on `REPO_ROOT`
 - `config.py` is the single source of truth for all env vars — never `os.getenv()` outside it
 - Always update `/setup` when adding or changing an endpoint — it's the agent contract

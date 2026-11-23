@@ -24,6 +24,7 @@ os.environ.setdefault(
 )
 sys.path.insert(0, os.path.dirname(__file__))
 from app import artifact_store, tool_registry
+from app.metrics_sink import sink as metrics_sink
 
 
 ENGINE_BASE = os.getenv("CONTEXT_ENGINE_URL", "http://localhost:8088").rstrip("/")
@@ -597,17 +598,32 @@ def _first_text(value: Any, *, limit: int = 220) -> str:
     return ""
 
 
+def _answer_excerpt(value: Any) -> str:
+    """Keep the agent's answer readable in the reference response.
+
+    The answer is what investigate_codebase delivers, so it gets up to
+    MCP_INLINE_LIMIT characters with its line breaks intact rather than a
+    one-line 180-character teaser; the full text stays in the artifact.
+    """
+    if not isinstance(value, str) or not value.strip():
+        return ""
+    text = value.strip()
+    if len(text) <= MCP_INLINE_LIMIT:
+        return text
+    return text[:MCP_INLINE_LIMIT].rstrip() + " … [truncated; full answer at artifact_path]"
+
+
 def _summarize_payload(name: str, payload: dict[str, Any]) -> str:
     if name == "investigate_codebase":
         calls = len(payload.get("tool_calls_made") or [])
         stopped = payload.get("stopped_reason") or ""
         status = payload.get("status") or stopped or "complete"
-        answer = _first_text(payload.get("final_answer"), limit=180)
+        answer = _answer_excerpt(payload.get("final_answer"))
         if stopped and stopped != "final_answer":
             partial = answer and not answer.startswith("[agent completed")
             if partial:
                 return (
-                    f"Agent run partial ({stopped}); {calls} tool calls. "
+                    f"Agent run partial ({stopped}); {calls} tool calls.\n"
                     f"{answer}"
                 ).strip()
             return (
@@ -617,9 +633,9 @@ def _summarize_payload(name: str, payload: dict[str, Any]) -> str:
         verification = payload.get("verification") if isinstance(payload.get("verification"), dict) else {}
         if verification and verification.get("passed") is not True:
             return (
-                f"Agent run unverified; {calls} tool calls. {answer}"
+                f"Agent run unverified; {calls} tool calls.\n{answer}"
             ).strip()
-        return f"Agent run {status}; {calls} tool calls. {answer}".strip()
+        return f"Agent run {status}; {calls} tool calls.\n{answer}".strip()
     if name == "load_context":
         files = len(payload.get("files") or [])
         risks = len(payload.get("risks") or [])
@@ -783,7 +799,7 @@ def _normalize_investigate_tools(arguments: dict[str, Any]) -> dict[str, Any]:
         else:
             dropped.append(entry)
 
-    normalized["tools"] = aliased or None
+    normalized["tools"] = aliased
 
     if dropped:
         dropped_note = (
@@ -844,6 +860,29 @@ def _normalize_investigate_arguments(arguments: dict[str, Any]) -> dict[str, Any
 
 
 async def _call_tool(name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+    """Dispatch one MCP tool call and record its latency for the stats dashboard."""
+    started = time.monotonic()
+    outcome = "error"
+    size_bytes = None
+    try:
+        result = await _dispatch_tool(name, arguments)
+        outcome = "success"
+        size_bytes = _json_size(result)
+        return result
+    except AdapterError as exc:
+        outcome = "timeout" if "timed out" in str(exc).lower() else "adapter_error"
+        raise
+    finally:
+        metrics_sink.enqueue(
+            "mcp_tool",
+            name,
+            (time.monotonic() - started) * 1000,
+            outcome,
+            size_bytes=size_bytes,
+        )
+
+
+async def _dispatch_tool(name: str, arguments: dict[str, Any]) -> dict[str, Any]:
     rest_arguments, response_mode = _pop_response_mode(arguments)
     if name == "draft_file":
         draft_mode = rest_arguments.pop("draft_mode", "edit")

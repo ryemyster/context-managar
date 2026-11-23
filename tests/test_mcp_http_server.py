@@ -221,3 +221,17 @@ async def test_adapter_errors_become_tool_failures():
     ):
         with pytest.raises(RuntimeError, match="REST unavailable"):
             await mcp_http.scan_directory("owner/repo/src")
+
+
+def test_startup_banner_reports_effective_timeouts(monkeypatch):
+    import mcp_server
+
+    monkeypatch.setattr(mcp_server, "REQUEST_TIMEOUT", 360.0)
+    monkeypatch.setattr(mcp_server, "RUN_TIMEOUT", 1320.0)
+    monkeypatch.setattr(mcp_server, "POLL_INTERVAL", 1.0)
+
+    banner = mcp_http.startup_banner()
+
+    assert "request_timeout=360s" in banner
+    assert "run_timeout=1320s" in banner
+    assert "poll_interval=1s" in banner

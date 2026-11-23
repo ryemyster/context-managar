@@ -1,5 +1,6 @@
 """Provider-neutral inference service and task-role routing."""
 
+import copy
 import json
 import re
 import time
@@ -14,6 +15,41 @@ from .factory import create_provider
 from .models import ChatRequest, EmbeddingRequest, GenerationRequest
 from .provider import InferenceProvider
 
+# Prompt budgeting for agent calls. Measured prompts ran 4.6-5.0 characters per
+# token; budgeting at 3.5 leaves room for code-heavy text that tokenizes worse.
+_CHARS_PER_TOKEN = 3.5
+_TEMPLATE_TOKENS = 256      # chat template, role markers, response priming
+_MIN_PROMPT_CHARS = 1500
+_CONTEXT_OVERFLOW = re.compile(
+    r"request \((\d+) tokens\) exceeds the available context size \((\d+) tokens\)"
+)
+
+
+def context_overflow(error: object) -> tuple[int, int] | None:
+    """(requested, available) tokens when an error says the prompt overflowed."""
+    match = _CONTEXT_OVERFLOW.search(str(error or ""))
+    return (int(match.group(1)), int(match.group(2))) if match else None
+
+
+def shrunk_budget(
+    prompt_chars: int,
+    reserved_chars: int,
+    overflow: tuple[int, int],
+    max_tokens: int,
+) -> int:
+    """Variable-content budget for a retry after an overflow.
+
+    Uses the rejected prompt's own characters per token: of its prompt_chars,
+    reserved_chars were fixed text, the rest was variable content, and the
+    variable part must lose the excess tokens plus room for the output.
+    """
+    requested, available = overflow
+    chars_per_token = prompt_chars / max(requested, 1)
+    allowed_tokens = available - max_tokens - _TEMPLATE_TOKENS
+    excess_chars = int((requested - allowed_tokens) * chars_per_token * 1.2)
+    used_variable = max(0, prompt_chars - reserved_chars)
+    return max(_MIN_PROMPT_CHARS, used_variable - excess_chars)
+
 
 class InferenceService:
     def __init__(self, settings: InferenceConfig | None = None):
@@ -25,19 +61,37 @@ class InferenceService:
             self.embedding_provider = self.generation_provider
         else:
             self.embedding_provider = create_provider(self.settings.embedding)
+        # Smallest context an overflow error reported per model; used when the
+        # server cannot say what it loaded.
+        self._context_limits: dict[str, int] = {}
 
-    async def generate(self, prompt: str) -> str:
+    async def generate(
+        self,
+        prompt: str,
+        response_schema: dict | None = None,
+    ) -> str:
+        """Fast-role generation. Pass response_schema when the caller parses JSON:
+        without it, smaller models intermittently emit malformed JSON."""
         request = GenerationRequest(
             prompt=prompt,
             model=self.settings.fast_model,
             timeout=app_config.OLLAMA_TIMEOUT,
             temperature=0.1,
-            max_tokens=app_config.OLLAMA_NUM_PREDICT,
+            max_tokens=(
+                app_config.OLLAMA_JSON_NUM_PREDICT
+                if response_schema
+                else app_config.OLLAMA_NUM_PREDICT
+            ),
             context_window=app_config.OLLAMA_NUM_CTX,
+            response_schema=response_schema,
         )
         return await self._generate(request, "generate")
 
-    async def generate_reasoning(self, prompt: str) -> str:
+    async def generate_reasoning(
+        self,
+        prompt: str,
+        response_schema: dict | None = None,
+    ) -> str:
         request = GenerationRequest(
             prompt=prompt,
             model=self.settings.reasoning_model,
@@ -45,6 +99,7 @@ class InferenceService:
             temperature=0.2,
             max_tokens=app_config.OLLAMA_REASON_PREDICT,
             context_window=app_config.OLLAMA_NUM_CTX,
+            response_schema=response_schema,
         )
         return await self._generate(request, "reasoning")
 
@@ -112,7 +167,7 @@ class InferenceService:
                 EmbeddingRequest(
                     text=text,
                     model=self.settings.embedding_model,
-                    timeout=90.0,
+                    timeout=app_config.OLLAMA_EMBED_TIMEOUT,
                 )
             )
             duration_ms = (time.monotonic() - started) * 1000
@@ -213,8 +268,72 @@ class InferenceService:
                 duration_ms=(time.monotonic() - started) * 1000,
                 outcome="error",
             )
+            overflow = context_overflow(exc)
+            if overflow:
+                self._context_limits[model or self.settings.agent_model] = overflow[1]
             log.error("inference chat error: %s", exc)
             return {"error": str(exc)}
+
+    async def context_tokens(self, model: str) -> int:
+        """Context the model can actually use.
+
+        Prefers what the server reports it loaded: Ollama falls back to a smaller
+        context than num_ctx when the requested one does not fit in memory.
+        Then the smallest size an overflow error reported, then OLLAMA_NUM_CTX.
+        """
+        configured = app_config.OLLAMA_NUM_CTX
+        probe = getattr(self.generation_provider, "loaded_context", None)
+        loaded = None
+        if probe is not None:
+            try:
+                loaded = await probe(model)
+            except Exception as exc:
+                log.debug("inference context probe failed: %s", exc)
+        if loaded:
+            self._context_limits[model] = loaded
+            return min(configured, loaded)
+        learned = self._context_limits.get(model)
+        return min(configured, learned) if learned else configured
+
+    async def prompt_budget_chars(
+        self,
+        model: str,
+        max_tokens: int,
+        reserved_chars: int = 0,
+    ) -> int:
+        """Characters of variable prompt content that fit beside max_tokens of output."""
+        usable = await self.context_tokens(model) - max_tokens - _TEMPLATE_TOKENS
+        return max(_MIN_PROMPT_CHARS, int(usable * _CHARS_PER_TOKEN) - reserved_chars)
+
+    async def _chat_fitting(
+        self,
+        build,
+        *,
+        model: str,
+        max_tokens: int,
+        reserved_chars: int = 0,
+        **chat_kwargs,
+    ) -> dict:
+        """chat() with messages built for the current context budget.
+
+        build(budget_chars) returns the messages. When the server still reports
+        an overflow (the estimate is approximate, or the model reloaded with a
+        smaller context), rebuild once with a smaller budget.
+        """
+        budget = await self.prompt_budget_chars(model, max_tokens, reserved_chars)
+        built = build(budget)
+        message = await self.chat(built, model=model, max_tokens=max_tokens, **chat_kwargs)
+        overflow = context_overflow(message.get("error"))
+        if overflow:
+            sent_chars = len(json.dumps(built)) + len(json.dumps(chat_kwargs.get("tools") or []))
+            smaller = shrunk_budget(sent_chars, reserved_chars, overflow, max_tokens)
+            log.warning(
+                "inference prompt overflowed the %d-token context (%d tokens); "
+                "retrying with %d chars instead of %d",
+                overflow[1], overflow[0], smaller, budget,
+            )
+            message = await self.chat(build(smaller), model=model, max_tokens=max_tokens, **chat_kwargs)
+        return message
 
     async def chat_with_tools(
         self,
@@ -223,10 +342,12 @@ class InferenceService:
         model: str | None = None,
         timeout: float | None = None,
     ) -> dict:
-        return await self.chat(
-            messages,
-            tools=tools,
+        return await self._chat_fitting(
+            lambda budget: _fit_native_messages(messages, budget),
             model=model or self.settings.selection_model,
+            max_tokens=app_config.OLLAMA_AGENT_NUM_PREDICT,
+            reserved_chars=len(json.dumps(tools)),
+            tools=tools,
             timeout=timeout,
         )
 
@@ -237,20 +358,15 @@ class InferenceService:
         model: str | None = None,
         timeout: float | None = None,
     ) -> dict:
-        names = [
-            tool.get("function", {}).get("name")
-            for tool in tools
-            if tool.get("function", {}).get("name")
-        ]
-        if not names:
-            return {"error": "no enabled tools"}
-        conversation = [
-            {
-                "role": message.get("role", ""),
-                "content": str(message.get("content") or "")[:2500],
-            }
-            for message in messages[-8:]
-        ]
+        """Choose the next agent step with a schema-constrained response.
+
+        Returns {"function": {"name", "arguments"}} for a tool call,
+        {"finish": True} when the model judges the gathered evidence sufficient,
+        or {"error": ...}. Finishing is offered only after a tool has returned
+        evidence. Selection never writes the answer: the caller synthesizes it
+        separately, because free-text answers inside this token-capped object
+        were cut off mid-string and left the JSON unparseable.
+        """
         compact_tools = [
             {
                 "name": tool["function"]["name"],
@@ -260,30 +376,36 @@ class InferenceService:
             for tool in tools
             if tool.get("function", {}).get("name")
         ]
-        prompt = (
-            f"Conversation and evidence:\n{json.dumps(conversation, separators=(',', ':'))}\n\n"
-            f"Enabled tools:\n{json.dumps(compact_tools, separators=(',', ':'))}\n\n"
-            "Choose the next action. Use call_tool only when more repository evidence "
-            "is required. Use final_answer when the existing tool evidence is enough. "
+        names = [tool["name"] for tool in compact_tools]
+        if not names:
+            return {"error": "no enabled tools"}
+        has_evidence = any(message.get("role") == "tool" for message in messages)
+        if has_evidence:
+            rule = (
+                "Use finish only when the tool evidence already contains the specific "
+                "facts the task asks for; a file listing or a search hit alone is rarely "
+                "enough. Otherwise use call_tool to gather what is missing."
+            )
+        else:
+            rule = "No tool has returned evidence yet, so call the tool that will gather it."
+            if "read_file" in names:
+                rule += " When the task names a specific file path, call read_file on that path."
+        tools_json = json.dumps(compact_tools, separators=(',', ':'))
+        instruction = (
+            f"Choose the next action. {rule} "
             "Never repeat an identical successful tool call."
         )
-        schema = {
-            "type": "object",
-            "properties": {
-                "action": {
-                    "type": "string",
-                    "enum": ["call_tool", "final_answer"],
-                },
-                "name": {"type": "string", "enum": names},
-                "arguments": {"type": "object"},
-                "final_answer": {"type": "string"},
-            },
-            "required": ["action", "name", "arguments", "final_answer"],
-            "additionalProperties": False,
-        }
-        request_timeout = timeout or app_config.OLLAMA_AGENT_SELECT_TIMEOUT
-        message = await self.chat(
-            [
+
+        def build(budget: int) -> list[dict]:
+            conversation = _fit_conversation(
+                messages,
+                min(budget, app_config.AGENT_EVIDENCE_MAX_CHARS),
+            )
+            # Fixed text first, then the history (which only grows at its end),
+            # then the step-specific rule: consecutive selections share a long
+            # prompt prefix that Ollama reuses from cache instead of re-reading
+            # (~10 ms per token on a 16 GB Mac).
+            return [
                 {
                     "role": "system",
                     "content": (
@@ -291,13 +413,26 @@ class InferenceService:
                         "the JSON object required by the response schema."
                     ),
                 },
-                {"role": "user", "content": prompt},
-            ],
+                {
+                    "role": "user",
+                    "content": (
+                        f"Enabled tools:\n{tools_json}\n\n"
+                        f"Conversation and evidence:\n{json.dumps(conversation, separators=(',', ':'))}\n\n"
+                        f"{instruction}"
+                    ),
+                },
+            ]
+
+        schema = _selection_schema(compact_tools, allow_finish=has_evidence)
+        request_timeout = timeout or app_config.OLLAMA_AGENT_SELECT_TIMEOUT
+        message = await self._chat_fitting(
+            build,
             model=model or self.settings.selection_model,
+            max_tokens=200,
+            reserved_chars=len(tools_json) + len(instruction) + 300,
             timeout=request_timeout,
             response_schema=schema,
             temperature=0,
-            max_tokens=200,
         )
         if message.get("error"):
             error = message["error"]
@@ -319,19 +454,22 @@ class InferenceService:
             if name in names and isinstance(arguments, dict):
                 return {"function": {"name": name, "arguments": arguments}}
         parsed = parse_json_response(str(message.get("content") or ""))
-        if parsed.get("action") == "final_answer" or (
+        # "final_answer" is the pre-anyOf spelling; a provider that ignores the
+        # schema may still produce it. Its text is discarded either way.
+        if parsed.get("action") in {"finish", "final_answer"} or (
             parsed.get("final_answer") and parsed.get("action") is None
         ):
-            final_answer = str(parsed.get("final_answer") or "").strip()
-            return (
-                {"final_answer": final_answer}
-                if final_answer
-                else {"error": "structured action returned an empty final answer"}
-            )
+            if has_evidence:
+                return {"finish": True}
+            return {"error": "structured selection chose to finish before any tool evidence"}
         nested_tool = parsed.get("tool_call") or parsed.get("tool") or {}
         if isinstance(nested_tool, dict):
             name = parsed.get("name") or nested_tool.get("name")
-            arguments = parsed.get("arguments") or nested_tool.get("arguments")
+            # `{}` is a valid argument object (zero-argument tools such as
+            # health_check); test presence, not truthiness.
+            arguments = (
+                parsed["arguments"] if "arguments" in parsed else nested_tool.get("arguments")
+            )
         else:
             name = parsed.get("name")
             arguments = parsed.get("arguments")
@@ -340,6 +478,11 @@ class InferenceService:
             or name not in names
             or not isinstance(arguments, dict)
         ):
+            content = str(message.get("content") or "")
+            log.warning(
+                "inference selection invalid len=%d head=%r tail=%r",
+                len(content), content[:160], content[-80:],
+            )
             return {"error": "structured tool selection returned an invalid call"}
         return {"function": {"name": name, "arguments": arguments}}
 
@@ -383,7 +526,7 @@ class InferenceService:
             timeout=timeout or app_config.OLLAMA_AGENT_VERIFY_TIMEOUT,
             response_schema=schema,
             temperature=0,
-            max_tokens=200,
+            max_tokens=app_config.OLLAMA_AGENT_VERIFY_NUM_PREDICT,
         )
         if message.get("error"):
             return {
@@ -412,28 +555,37 @@ class InferenceService:
         model: str | None = None,
         timeout: float | None = None,
     ) -> dict:
-        original_task = next(
+        task_index = next(
             (
-                str(message.get("content") or "").strip()
-                for message in messages
+                index
+                for index, message in enumerate(messages)
                 if message.get("role") == "user" and message.get("content")
             ),
-            "",
+            None,
         )
-        conversation = [
-            {
-                "role": message.get("role", ""),
-                "content": str(message.get("content") or "")[:3000],
-            }
-            for message in messages[-8:]
-        ]
-        message = await self.chat(
-            [
+        original_task = (
+            str(messages[task_index]["content"]).strip() if task_index is not None else ""
+        )
+        history = _render_conversation([
+            message
+            for index, message in enumerate(messages)
+            if index != task_index and message.get("role") != "system"
+        ])
+        original_task = original_task[:4000]
+
+        def build(budget: int) -> list[dict]:
+            conversation = _newest_within(
+                history,
+                min(app_config.AGENT_EVIDENCE_MAX_CHARS, budget),
+            )
+            return [
                 {
                     "role": "system",
                     "content": (
                         "Answer the repository task using only the accumulated "
-                        "tool evidence. Be concise and cite repository-relative paths. "
+                        "tool evidence. Be concise. Cite repository-relative paths, "
+                        "and cite line numbers exactly as the evidence shows them. "
+                        "State the answer directly without describing your process. "
                         "Do not call tools."
                     ),
                 },
@@ -446,9 +598,14 @@ class InferenceService:
                         "Answer exactly the task. Do not broaden the answer."
                     ),
                 },
-            ],
+            ]
+
+        message = await self._chat_fitting(
+            build,
             model=model or self.settings.fast_model,
-            timeout=timeout or app_config.OLLAMA_AGENT_SELECT_TIMEOUT,
+            max_tokens=app_config.OLLAMA_AGENT_NUM_PREDICT,
+            reserved_chars=len(original_task) + 700,
+            timeout=timeout or app_config.OLLAMA_AGENT_CALL_TIMEOUT,
             temperature=0,
         )
         if message.get("error"):
@@ -490,6 +647,163 @@ class InferenceService:
     @staticmethod
     def parse_json_response(text: str) -> dict:
         return parse_json_response(text)
+
+
+def _render_conversation(messages: list[dict]) -> list[dict]:
+    """Compact chat history for a single-prompt model call.
+
+    Assistant tool calls are spelled out ("called read_file {...}") so the model
+    knows which file or query produced each following tool result; the native
+    message has empty content. Each message is capped slightly above
+    AGENT_TOOL_RESULT_MAX_CHARS so a tool result's paging footer survives.
+    """
+    per_message = app_config.AGENT_TOOL_RESULT_MAX_CHARS + 200
+    rendered = []
+    for message in messages:
+        content = str(message.get("content") or "")
+        calls = []
+        for call in message.get("tool_calls") or []:
+            function = call.get("function") if isinstance(call, dict) else None
+            if isinstance(function, dict):
+                arguments = function.get("arguments") or {}
+                if not isinstance(arguments, str):
+                    arguments = json.dumps(arguments, sort_keys=True)
+                calls.append(f"called {function.get('name', '')} {arguments}")
+        if calls:
+            content = "\n".join([content, *calls]).strip()
+        rendered.append({"role": message.get("role", ""), "content": content[:per_message]})
+    return rendered
+
+
+def _newest_within(items: list[dict], budget: int) -> list[dict]:
+    """Keep the most recent messages whose content fits the character budget.
+
+    The newest message is always kept, cut to the budget if it alone is larger.
+    """
+    kept: list[dict] = []
+    used = 0
+    for item in reversed(items):
+        size = len(item["content"]) + 32
+        if used + size > budget:
+            if not kept:
+                kept.append({**item, "content": item["content"][: max(0, budget - 32)]})
+            break
+        kept.append(item)
+        used += size
+    kept.reverse()
+    return kept
+
+
+def _fit_conversation(messages: list[dict], budget: int) -> list[dict]:
+    """Rendered agent history for one prompt, within budget characters.
+
+    Keeps the agent system prompt when it fits in a quarter of the budget (it
+    carries the required-files instruction), then the task (first user
+    message), then as many of the newest messages as fit.
+    """
+    rendered = _render_conversation(messages)
+    system_index = 0 if messages and messages[0].get("role") == "system" else None
+    task_index = next(
+        (i for i, message in enumerate(messages) if message.get("role") == "user"),
+        None,
+    )
+    remaining = budget
+    head: list[dict] = []
+    if system_index is not None:
+        system = rendered[system_index]
+        if len(system["content"]) + 32 <= budget // 4:
+            head.append(system)
+            remaining -= len(system["content"]) + 32
+    if task_index is not None:
+        task = {**rendered[task_index], "content": rendered[task_index]["content"][: budget // 3]}
+        head.append(task)
+        remaining -= len(task["content"]) + 32
+    others = [r for i, r in enumerate(rendered) if i not in (system_index, task_index)]
+    tail = _newest_within(others, remaining) if others and remaining > 64 else []
+    return head + tail
+
+
+def _fit_native_messages(messages: list[dict], budget: int) -> list[dict]:
+    """Trim native chat history to budget characters.
+
+    Keeps the system prompt and the task, then the newest messages; a tool
+    result whose assistant tool call was dropped is dropped with it.
+    """
+    per_message = app_config.AGENT_TOOL_RESULT_MAX_CHARS + 200
+
+    def capped(message: dict) -> dict:
+        content = message.get("content")
+        if isinstance(content, str) and len(content) > per_message:
+            return {**message, "content": content[:per_message]}
+        return message
+
+    def size(message: dict) -> int:
+        return (
+            min(len(str(message.get("content") or "")), per_message)
+            + len(json.dumps(message.get("tool_calls") or []))
+            + 32
+        )
+
+    head: list[dict] = []
+    start = 0
+    if messages and messages[0].get("role") == "system":
+        head.append(capped(messages[0]))
+        start = 1
+    if start < len(messages) and messages[start].get("role") == "user":
+        head.append(capped(messages[start]))
+        start += 1
+    used = sum(size(message) for message in head)
+    tail: list[dict] = []
+    for message in reversed(messages[start:]):
+        if tail and used + size(message) > budget:
+            break
+        tail.append(capped(message))
+        used += size(message)
+    tail.reverse()
+    while tail and tail[0].get("role") == "tool":
+        tail.pop(0)
+    return head + tail
+
+
+def _selection_schema(tools: list[dict], allow_finish: bool) -> dict:
+    """Build the next-step schema: one anyOf branch per enabled tool.
+
+    Each branch pins the tool name and uses that tool's own parameter schema,
+    so the model cannot pair one tool's name with another's arguments or put
+    arbitrary content in "arguments". The finish branch is present only when
+    tool evidence exists.
+
+    Top-level anyOf is verified against Ollama; wrapping it in an object made
+    the local model choose worse steps. OpenAI-compatible servers may reject
+    a top-level anyOf, in which case selection errors and the agent falls back
+    to native tool calling.
+    """
+    branches = []
+    for tool in tools:
+        parameters = tool.get("parameters")
+        arguments = copy.deepcopy(parameters) if isinstance(parameters, dict) and parameters else {
+            "type": "object",
+        }
+        if arguments.get("type") == "object" and "properties" in arguments:
+            arguments.setdefault("additionalProperties", False)
+        branches.append({
+            "type": "object",
+            "properties": {
+                "action": {"type": "string", "enum": ["call_tool"]},
+                "name": {"type": "string", "enum": [tool["name"]]},
+                "arguments": arguments,
+            },
+            "required": ["action", "name", "arguments"],
+            "additionalProperties": False,
+        })
+    if allow_finish:
+        branches.append({
+            "type": "object",
+            "properties": {"action": {"type": "string", "enum": ["finish"]}},
+            "required": ["action"],
+            "additionalProperties": False,
+        })
+    return {"anyOf": branches}
 
 
 def parse_json_response(text: str) -> dict:

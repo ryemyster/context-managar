@@ -3,6 +3,7 @@
 import httpx
 
 from ...logger import log
+from ._http import raise_with_detail
 from ..models import (
     ChatRequest,
     EmbeddingRequest,
@@ -15,9 +16,14 @@ from ..models import (
 class OpenAICompatibleProvider:
     name = "openai_compatible"
 
-    def __init__(self, endpoint: str, api_key: str = ""):
+    def __init__(self, endpoint: str, api_key: str = "", reasoning_effort: str = ""):
         self.endpoint = endpoint.rstrip("/")
         self.api_key = api_key
+        # Thinking models otherwise spend the whole max_tokens budget reasoning
+        # and return empty content; "none" turns that off on servers that
+        # accept it (verified on Ollama's /v1). Unset by default because some
+        # servers reject the field for models that do not reason.
+        self.reasoning_effort = reasoning_effort
         self._client: httpx.AsyncClient | None = None
 
     def get_client(self) -> httpx.AsyncClient:
@@ -52,6 +58,7 @@ class OpenAICompatibleProvider:
                 timeout=request.timeout,
                 temperature=request.temperature,
                 max_tokens=request.max_tokens,
+                response_schema=request.response_schema,
                 extra=request.extra,
             )
         )
@@ -79,13 +86,15 @@ class OpenAICompatibleProvider:
                     "schema": request.response_schema,
                 },
             }
+        if self.reasoning_effort:
+            payload["reasoning_effort"] = self.reasoning_effort
         payload.update(request.extra)
         response = await self.get_client().post(
             "/chat/completions",
             json=payload,
             timeout=request.timeout,
         )
-        response.raise_for_status()
+        raise_with_detail(response)
         return self._message(response.json())
 
     async def embed(self, request: EmbeddingRequest) -> list[float] | None:
@@ -94,7 +103,7 @@ class OpenAICompatibleProvider:
             json={"model": request.model, "input": request.text},
             timeout=request.timeout,
         )
-        response.raise_for_status()
+        raise_with_detail(response)
         data = response.json().get("data") or []
         return data[0].get("embedding") if data else None
 
@@ -112,6 +121,9 @@ class OpenAICompatibleProvider:
 
     async def loaded_models(self) -> list[str]:
         return []
+
+    async def loaded_context(self, model: str) -> int | None:
+        return None
 
     async def capabilities(self) -> ProviderCapabilities:
         return ProviderCapabilities(

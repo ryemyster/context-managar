@@ -27,20 +27,45 @@ A healthy `/health` response shows `status: ok` for each model and Supabase.
 Check the configured generation provider's model inventory; check local
 embeddings separately with `ollama list`.
 
+## Stats dashboard
+
+`http://localhost:9333` charts health, latency (time to serve), indexing (time
+to sync), usage, agent-run impact, and storage over time. It runs as its own
+launchd service so it can report REST or MCP being down.
+
+```bash
+bash scripts/install-stats.sh               # install / restart (needs install-native.sh first)
+bash scripts/install-stats.sh --uninstall   # remove
+curl -s localhost:9333/api/overview | python3 -m json.tool
+curl -s "localhost:9333/api/series?range=7d" | python3 -m json.tool
+```
+
+Data sources:
+- **Metrics DB** (`METRICS_DB_PATH`, default `<OUTPUT_DIR parent>/metrics/metrics.sqlite3`):
+  REST, MCP, model and vector latency samples, plus the dashboard's health polls
+  (every 60s; full `/health` every 5 min). History starts when REST and MCP are
+  restarted with metric persistence. Retained `METRICS_RETENTION_DAYS` (90).
+- **Artifact store** (`events.jsonl`, `records/`): usage, agent-run outcomes and
+  durations, context notes. Covers all history.
+
+Dashboard health polls (`/healthcheck`, `/health`) appear dimmed as monitoring
+traffic and are excluded from the REST latency trend.
+
 ---
 
 ## Service management
 
 ### Plist files
 
-Two plist files control the two services:
+Three plist files control the three services:
 
 | Plist | Service |
 |-------|---------|
 | `~/Library/LaunchAgents/life.ascendvent.context-manager.plist` | REST API on `:8088` |
 | `~/Library/LaunchAgents/life.ascendvent.context-engine-mcp.plist` | MCP transport on `:8089/mcp` |
+| `~/Library/LaunchAgents/life.ascendvent.context-engine-stats.plist` | Stats dashboard on `127.0.0.1:9333` |
 
-Both are installed in `~/Library/LaunchAgents/` — user-level agents, auto-started on login, restarted on crash.
+All are installed in `~/Library/LaunchAgents/` — user-level agents, auto-started on login, restarted on crash.
 
 ---
 
@@ -141,12 +166,13 @@ The service will not restart on login until you `launchctl load` it again. The p
 
 ## Logs
 
-Two services, two log files:
+Three services, three log files:
 
 | Service | Log file |
 |---|---|
 | REST API (`:8088`) | `~/Library/Logs/context-manager.log` |
 | MCP transport (`:8089/mcp`) | `~/Library/Logs/context-engine-mcp.log` |
+| Stats dashboard (`127.0.0.1:9333`) | `~/Library/Logs/context-engine-stats.log` |
 
 ```bash
 # Follow REST API live
@@ -244,9 +270,9 @@ Remember to set it back after your debug session — TRACE at 50 MB/rotation can
 | Role | Env var | Used by |
 |------|---------|---------|
 | Reasoning | `INFERENCE_REASONING_MODEL` | `/diff-summary` |
-| Agent | `INFERENCE_AGENT_MODEL` | `/agents/run` structured selection and answer generation |
-| Selection fallback / verification | `INFERENCE_SELECTION_MODEL` / `INFERENCE_VERIFICATION_MODEL` | `/agents/run` fallback tool calling and evidence verification |
-| Fast | `INFERENCE_FAST_MODEL` | `/context`, `/draft`, `/scaffold`, `/scan`, `/find`, `/summarize` |
+| Agent | `INFERENCE_AGENT_MODEL` | model label in `/agents/run` reports and health; default for chat calls that name no role |
+| Selection / verification | `INFERENCE_SELECTION_MODEL` / `INFERENCE_VERIFICATION_MODEL` | `/agents/run` next-step selection (structured, with native tool-call fallback) and evidence verification |
+| Fast | `INFERENCE_FAST_MODEL` | `/context`, `/draft`, `/scaffold`, `/scan`, `/find`, `/summarize`, and `/agents/run` answer writing |
 | Embedding | `INFERENCE_EMBEDDING_MODEL` | `/index`, `/vector-search`, `/context` |
 
 For cloud generation, set `INFERENCE_GENERATION_PROVIDER=openai_compatible`.

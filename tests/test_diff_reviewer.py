@@ -58,3 +58,14 @@ async def test_review_diff_returns_deterministic_manifest(monkeypatch):
     assert result["risk_findings"] == [
         {"category": "generic_hardening", "description": "May miss headers."}
     ]
+
+
+@pytest.mark.asyncio
+async def test_review_diff_constrains_model_output_to_its_json_contract(monkeypatch):
+    generate = AsyncMock(return_value='{"summary":"s","risks":[],"test_recommendations":[]}')
+    monkeypatch.setattr(diff_reviewer.inference, "generate_reasoning", generate)
+
+    await diff_reviewer.review_diff("diff --git a/x.py b/x.py\n+new\n")
+
+    schema = generate.await_args.kwargs["response_schema"]
+    assert schema["required"] == ["summary", "risks", "test_recommendations"]
