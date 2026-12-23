@@ -1,0 +1,12 @@
+# Everything the MCP service needs; installed without requirements.txt.
+mcp==2.4.1
+# The adapter imports the REST app's modules: keep these two pins the same as
+# in requirements.txt.
+fastapi==0.115.0
+httpx==0.27.2
+# Newer than the REST service's pins because the MCP SDK requires it, but still
+# compatible with FastAPI 0.115.
+pydantic>=2.12.0,<3.0.0
+uvicorn[standard]>=0.31.1,<0.32.0
+starlette>=0.37.2,<0.39.0
+sse-starlette>=3.0.0,<4.0.0

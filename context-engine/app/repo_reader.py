@@ -5,10 +5,49 @@ All path operations go through safe_resolve().
 No writes. No follows outside REPO_ROOT.
 """
 
+import os
 from pathlib import Path
 from fastapi import HTTPException
 from . import config
 from .logger import log
+
+
+def normalize_repo_path(path: str) -> str:
+    """
+    Normalize caller-supplied paths to a canonical REPO_ROOT-relative path.
+
+    Accepted forms:
+    - src/file.py
+    - ./src/file.py
+    - repo-name/src/file.py when REPO_ROOT.name == repo-name
+    - owner/repo-name/src/file.py when REPO_ROOT ends in owner/repo-name
+    - absolute paths under REPO_ROOT
+    """
+    raw = str(path or "").strip()
+    if not raw:
+        return ""
+
+    repo_root = config.REPO_ROOT.resolve()
+    candidate = Path(raw).expanduser()
+    if candidate.is_absolute():
+        resolved = candidate.resolve()
+        if resolved == repo_root:
+            return "."
+        if resolved.is_relative_to(repo_root):
+            return str(resolved.relative_to(repo_root))
+        return raw
+
+    parts = [part for part in raw.replace("\\", "/").split("/") if part and part != "."]
+    if not parts:
+        return "."
+
+    root_parts = repo_root.parts
+    if len(parts) >= 2 and len(root_parts) >= 2 and tuple(parts[:2]) == tuple(root_parts[-2:]):
+        parts = parts[2:] or ["."]
+    elif parts and parts[0] == repo_root.name:
+        parts = parts[1:] or ["."]
+
+    return "/".join(parts)
 
 
 def safe_resolve(rel_path: str) -> Path:
@@ -16,11 +55,19 @@ def safe_resolve(rel_path: str) -> Path:
     Resolve a relative path under REPO_ROOT.
     Raises HTTP 400 if the path would escape REPO_ROOT (path traversal guard).
     """
-    p = (config.REPO_ROOT / rel_path.lstrip("/")).resolve()
+    normalized = normalize_repo_path(rel_path)
+    p = (config.REPO_ROOT / normalized).resolve()
     if not p.is_relative_to(config.REPO_ROOT.resolve()):
         raise HTTPException(
             status_code=400,
             detail=f"Path traversal rejected: {rel_path!r}"
+        )
+    if p.name in config.NEVER_INDEX_FILES:
+        # Secret files (.env*) were only excluded from directory walks, so a
+        # direct read_file, /read or /summarize could still return them.
+        raise HTTPException(
+            status_code=403,
+            detail=f"Secret file is not readable: {rel_path!r}"
         )
     return p
 
@@ -28,7 +75,7 @@ def safe_resolve(rel_path: str) -> Path:
 def rel_path(path: Path) -> str:
     """Return path as string relative to REPO_ROOT."""
     try:
-        return str(path.relative_to(config.REPO_ROOT))
+        return str(path.resolve().relative_to(config.REPO_ROOT.resolve()))
     except ValueError:
         return str(path)
 
@@ -53,18 +100,31 @@ def walk_repo(base: Path, extensions: set[str] | None = None) -> list[Path]:
     Respects CODE_EXTENSIONS filter unless overridden.
     """
     ext_filter = extensions or config.CODE_EXTENSIONS
+    if base.is_file():
+        # A file path is a one-file scope. rglob() on a file yields nothing, which
+        # made scan/grep/find report "no matches" for a file that does match.
+        # The same filters apply, so naming a file exposes nothing new.
+        keep = base.suffix in ext_filter and not should_skip(base) and not is_never_index(base)
+        return [base] if keep else []
     results: list[Path] = []
-    try:
-        for item in sorted(base.rglob("*")):
+
+    def _denied(error: OSError) -> None:
+        log.debug("walk permission denied base=%s: %s", base, error)
+
+    # Prune SKIP_DIRS while walking; rglob() descended into node_modules, .git
+    # and virtualenvs and filtered afterwards, which dominated full-tree scans.
+    for root, dirnames, filenames in os.walk(base, onerror=_denied):
+        dirnames[:] = [name for name in dirnames if name not in config.SKIP_DIRS]
+        for name in filenames:
+            item = Path(root) / name
             if (
-                item.is_file()
-                and item.suffix in ext_filter
+                item.suffix in ext_filter
                 and not should_skip(item)
                 and not is_never_index(item)
+                and item.is_file()
             ):
                 results.append(item)
-    except PermissionError as e:
-        log.debug("walk permission denied base=%s: %s", base, e)
+    results.sort()
     return results
 
 

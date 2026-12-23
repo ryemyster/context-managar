@@ -1,0 +1,9 @@
+{
+  "mcpServers": {
+    "context-engine": {
+      "type": "http",
+      "url": "http://127.0.0.1:8089/mcp",
+      "timeout": 1500000
+    }
+  }
+}

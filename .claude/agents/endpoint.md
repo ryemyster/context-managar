@@ -39,9 +39,9 @@ _Generated: {ts()} — Model: {config.OLLAMA_MODEL}_
 **File 3: `context-engine/app/main.py`**
 - Import the new models at the top
 - Add the route, choosing the correct model call:
-  - Judgment/risk/synthesis → `ollama_client.generate_reasoning(prompt)`
-  - Code pattern/generation → `ollama_client.generate(prompt)`
-  - Embeddings only → `ollama_client.embed(text)`
+  - Judgment/risk/synthesis → `inference.generate_reasoning(prompt)`
+  - Code pattern/generation → `inference.generate(prompt)`
+  - Embeddings only → `inference.embed(text)`
 ```python
 @app.post("/foo", response_model=FooResponse)
 async def foo(req: FooRequest):

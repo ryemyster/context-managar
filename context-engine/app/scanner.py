@@ -5,13 +5,24 @@ Deterministic first: walk, read, extract imports.
 Model call last: one synthesis call on the collected snippet block.
 """
 
+import asyncio
 import time
-from pathlib import Path
 from . import config
 from .repo_reader import walk_repo, read_file, rel_path, safe_resolve, build_snippet_block
 from .search_worker import extract_imports
-from . import ollama_client
+from .inference import inference
 from .logger import log
+
+# Constrains the model's JSON so it always parses; mirrors the prompt below.
+_SCAN_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "summary": {"type": "string", "maxLength": 800},
+        "patterns": {"type": "array", "items": {"type": "string", "maxLength": 120}, "maxItems": 6},
+    },
+    "required": ["summary", "patterns"],
+    "additionalProperties": False,
+}
 
 
 async def scan_directory(path: str = "") -> dict:
@@ -27,10 +38,10 @@ async def scan_directory(path: str = "") -> dict:
     Returns file list, summary, patterns, dependencies.
     """
     t0 = time.monotonic()
-    base = safe_resolve(path) if path else config.REPO_ROOT
+    base = safe_resolve(path)
     log.debug("scan start path=%s max_files=%d", base, config.MAX_FILES_PER_SCAN)
 
-    files = walk_repo(base)
+    files = await asyncio.to_thread(walk_repo, base)
     file_paths = [rel_path(f) for f in files]
     log.debug("scan walk done files=%d dur=%.2fs", len(files), time.monotonic() - t0)
 
@@ -58,8 +69,8 @@ Code: {snippet_block}
 Respond with exactly this structure:
 {{"summary":"2-3 sentences on what this code does","patterns":["pattern1","pattern2"]}}"""
 
-    raw = await ollama_client.generate(prompt)
-    parsed = ollama_client.parse_json_response(raw)
+    raw = await inference.generate(prompt, response_schema=_SCAN_SCHEMA)
+    parsed = inference.parse_json_response(raw)
 
     summary  = parsed.get("summary",  raw[:300] if not parsed else "Could not parse model output")
     patterns = parsed.get("patterns", [])
@@ -67,7 +78,6 @@ Respond with exactly this structure:
     log.debug("scan done path=%s files=%d dur=%.2fs", path or "/", len(file_paths), time.monotonic() - t0)
     return {
         "files":        file_paths,
-        "snippets":     snippets,
         "summary":      summary,
         "patterns":     patterns,
         "dependencies": ext_deps[:60],

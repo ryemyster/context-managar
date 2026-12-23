@@ -1,0 +1,4 @@
+[mcp_servers.context-engine]
+url = "http://127.0.0.1:8089/mcp"
+# Must exceed CONTEXT_ENGINE_MCP_RUN_TIMEOUT so investigate_codebase can finish.
+tool_timeout_sec = 1500

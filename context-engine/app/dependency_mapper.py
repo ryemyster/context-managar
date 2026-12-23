@@ -5,15 +5,9 @@ Builds a dependency graph from source files.
 No model calls — pure text parsing.
 """
 
-import re
-from collections import defaultdict
-from pathlib import Path
 from . import config
 from .repo_reader import walk_repo, read_file, rel_path
 from .search_worker import extract_imports
-
-# Package.json detection
-PACKAGE_JSON_PATTERN = re.compile(r'"([^"]+)":\s*"[^"]*"')
 
 
 def is_internal(dep: str) -> bool:
