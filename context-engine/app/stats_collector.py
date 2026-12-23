@@ -371,6 +371,10 @@ class StatsCollector:
         rows = self._query("SELECT MIN(ts) AS ts FROM samples")
         return rows[0]["ts"] if rows and rows[0]["ts"] is not None else None
 
+    def metrics_dropped(self) -> int:
+        rows = self._query("SELECT COALESCE(SUM(count), 0) AS n FROM dropped_samples")
+        return rows[0]["n"] if rows else 0
+
     # Health -------------------------------------------------------------------
     def latest_health(self) -> dict[str, Any]:
         rows = self._query(
@@ -618,6 +622,7 @@ class StatsCollector:
             "metrics_db_path": str(db_path),
             "metrics_db_bytes": db_bytes,
             "metrics_since": self.metrics_since(),
+            "metrics_dropped": self.metrics_dropped(),
             "log_bytes": logs,
         }
 

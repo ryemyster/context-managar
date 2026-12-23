@@ -777,7 +777,7 @@ code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 1
       tile("Growth", bytes(st.record_bytes_per_day_30d) + "/day", "record bytes, last 30 days", { span: "span-3" }),
       tile("Records", compact(st.records), bytes(st.records_bytes), { span: "span-3" }),
       tile("Markdown", compact(st.markdown), bytes(st.markdown_bytes), { span: "span-3" }),
-      tile("Metrics DB", bytes(st.metrics_db_bytes), st.metrics_since ? "since " + new Date(st.metrics_since * 1000).toLocaleDateString() : "no samples yet", { span: "span-3" }),
+      tile("Metrics DB", bytes(st.metrics_db_bytes), (st.metrics_since ? "since " + new Date(st.metrics_since * 1000).toLocaleDateString() : "no samples yet") + ` · ${compact(st.metrics_dropped)} samples dropped`, { span: "span-3" }),
       tile("Logs", bytes(Object.values(logs).reduce((a, v) => a + (v || 0), 0)), Object.entries(logs).filter(([, v]) => v !== null).map(([k, v]) => k.replace(".log", "") + " " + bytes(v)).join(" · "), { span: "span-3" }),
     );
     const lastRows = (state.series.sync.vector_rows || []).slice(-1)[0];

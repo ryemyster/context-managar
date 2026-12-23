@@ -10,6 +10,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "context-engine
 from app import config
 from app.metrics import MetricsStore
 from app.metrics_sink import MetricsSink, connect
+from app.stats_collector import StatsCollector
 
 
 @pytest.fixture
@@ -56,6 +57,29 @@ def test_sink_failure_never_raises(tmp_path, monkeypatch):
     sink.enqueue("request", "GET /find", 1.0, "success")
     sink.flush()  # must not raise
     assert sink._dropped == 1
+
+    # Once the database is back, the count is saved once for the dashboard.
+    good_path = tmp_path / "metrics.sqlite3"
+    monkeypatch.setattr(config, "METRICS_DB_PATH", good_path)
+    collector = StatsCollector(db_path=good_path, output_dir=tmp_path / "artifacts")
+    assert collector.metrics_dropped() == 0
+    for _ in range(2):
+        sink.enqueue("request", "GET /find", 1.0, "success")
+        sink.flush()
+    assert collector.metrics_dropped() == 1
+    assert sink._dropped == 0
+
+
+def test_prune_failure_does_not_count_written_samples_as_dropped(db_path, monkeypatch):
+    def broken_prune(self, conn):
+        raise RuntimeError("prune failed")
+
+    monkeypatch.setattr(MetricsSink, "_maybe_prune", broken_prune)
+    sink = MetricsSink()
+    sink.enable(True)
+    sink.enqueue("request", "GET /find", 1.0, "success")
+    sink.flush()
+    assert sink._dropped == 0
 
 
 def test_sink_prunes_rows_past_retention(db_path, monkeypatch):

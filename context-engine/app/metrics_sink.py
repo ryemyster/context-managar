@@ -4,7 +4,8 @@ metrics_sink.py — durable, append-only metric samples for the stats dashboard.
 The in-process RollingSeries in metrics.py resets on every restart. This sink
 mirrors each sample into a local SQLite file so the dashboard on :9333 can chart
 history. Writes are batched on a daemon thread and never raise into the request
-path: if the database is unavailable, samples are dropped and logged once.
+path: if the database is unavailable, samples are dropped and logged once. The
+dropped count is saved with the next successful write, for the dashboard.
 
 Both the REST service and the MCP transport write here; WAL mode lets them and
 the dashboard reader share the file.
@@ -48,6 +49,11 @@ CREATE TABLE IF NOT EXISTS health_checks (
     detail_json  TEXT
 );
 CREATE INDEX IF NOT EXISTS health_checks_target_ts ON health_checks (target, ts);
+
+CREATE TABLE IF NOT EXISTS dropped_samples (
+    ts           REAL    NOT NULL,
+    count        INTEGER NOT NULL
+);
 """
 
 
@@ -146,6 +152,8 @@ class MetricsSink:
             (samples if table == "sample" else health).append(row)
         if not samples and not health:
             return
+        unwritten = len(samples) + len(health)
+        dropped = self._dropped
         try:
             conn = connect()
             try:
@@ -162,6 +170,10 @@ class MetricsSink:
                             "VALUES (?, ?, ?, ?, ?)",
                             health,
                         )
+                    if dropped:
+                        conn.execute("INSERT INTO dropped_samples (ts, count) VALUES (?, ?)", (time.time(), dropped))
+                unwritten = 0  # committed: a later prune error must not count these as dropped
+                self._dropped -= dropped
                 self._maybe_prune(conn)
             finally:
                 conn.close()
@@ -169,7 +181,7 @@ class MetricsSink:
                 log.info("metrics_sink recovered db=%s", config.METRICS_DB_PATH)
                 self._failed = False
         except Exception as exc:
-            self._dropped += len(samples) + len(health)
+            self._dropped += unwritten
             if not self._failed:
                 log.warning("metrics_sink write failed db=%s: %s", config.METRICS_DB_PATH, exc)
                 self._failed = True
@@ -185,6 +197,7 @@ class MetricsSink:
         with conn:
             conn.execute("DELETE FROM samples WHERE ts < ?", (cutoff,))
             conn.execute("DELETE FROM health_checks WHERE ts < ?", (cutoff,))
+            conn.execute("DELETE FROM dropped_samples WHERE ts < ?", (cutoff,))
 
 
 sink = MetricsSink()
