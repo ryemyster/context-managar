@@ -9,3 +9,16 @@ __pycache__/
 *.pyc
 .venv/
 .mcp-venv/
+.pytest_cache/
+.ruff_cache/
+
+# Machine-local files
+.DS_Store
+.claude/settings.local.json
+
+# Generated output: Docker artifacts dir, benchmark results, logs, local databases
+ai-context/
+ollama-benchmarks/
+*.log
+*.sqlite3
+*.sqlite3-*
