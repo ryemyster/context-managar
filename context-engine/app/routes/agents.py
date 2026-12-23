@@ -281,7 +281,10 @@ async def _run_agent_now(run_id: str, req: AgentRunRequest) -> None:
         return
     try:
         warnings = []
-        if result.stopped_reason != "final_answer":
+        unverified = result.stopped_reason in config.UNVERIFIED_STOP_REASONS
+        if unverified:
+            warnings.append(f"agent stopped with {result.stopped_reason}; final_answer is NOT verified")
+        elif result.stopped_reason != "final_answer":
             warnings.append(
                 f"agent stopped with {result.stopped_reason}; final_answer is diagnostic, not a verified answer"
             )
@@ -357,7 +360,8 @@ async def _run_agent_now(run_id: str, req: AgentRunRequest) -> None:
                 status=response_payload["status"],
             )
 
-        asyncio.create_task(supabase_vector.store_artifact(written))
+        if not unverified:  # the record above is indexed without its answer
+            asyncio.create_task(supabase_vector.store_artifact(written))
         metrics.record_agent_run(
             kind="agents/run",
             duration_ms=(time.monotonic() - started) * 1000,
@@ -418,13 +422,13 @@ async def agents_run(req: AgentRunRequest, background_tasks: BackgroundTasks):
     )
 
 
-@router.get("/agents/run/status/{run_id}")
+@router.get("/agents/run/status/{run_id}", response_model=AgentRunResponse)
 async def agents_run_status(run_id: str):
     """
     Poll the status of a queued agent run.
 
     Same shape as POST /agents/run once complete.
-    Status values: "running" | "complete" | "final_answer" | "max_iterations" | "timeout" | "model_error" | "error"
+    Status values: "running" | "verified" | "partial" | "blocked" | "failed" | "error"
     """
     if not all(c.isalnum() or c == "-" for c in run_id):
         raise HTTPException(status_code=400, detail="invalid run_id format")
@@ -432,15 +436,10 @@ async def agents_run_status(run_id: str):
     if not record_path.exists():
         raise HTTPException(status_code=404, detail=f"run_id {run_id!r} not found")
     record = json.loads(record_path.read_text(encoding="utf-8"))
-    resp = dict(record.get("response") or {})
+    # Fields a record lacks (a run still in progress) come from the model's defaults.
+    resp = {"task": "", **(record.get("response") or {})}
     resp["run_id"]         = run_id
     resp["status"]         = record.get("status", "unknown")
-    resp.setdefault("task",            "")
-    resp.setdefault("final_answer",    "")
-    resp.setdefault("tool_calls_made", [])
-    resp.setdefault("iterations",      0)
-    resp.setdefault("stopped_reason",  "")
-    resp.setdefault("warnings",        [])
     markdown_path = config.OUTPUT_DIR / "markdown" / f"{run_id}.md"
     resp["artifacts"] = {
         "event_id":  run_id,

@@ -45,7 +45,8 @@ class AgentResult:
     final_answer: str
     iterations: int
     tool_calls_made: list[dict] = field(default_factory=list)
-    # "final_answer" | "max_iterations" | "timeout" | "model_error" | "verification_failed"
+    # "final_answer" | "max_iterations" | "timeout" | "model_error" | "coverage_incomplete"
+    # | "verification_failed" | "verification_unavailable"
     stopped_reason: str = "final_answer"
     message_history: list[dict] = field(default_factory=list)
     memory_context_used: bool = False
@@ -140,8 +141,23 @@ def _inconclusive_answer(max_iter: int, tool_calls_made: list[dict]) -> str:
     )
 
 
-def _partial_answer_from_evidence(max_iter: int, tool_calls_made: list[dict]) -> str:
-    """Return a deterministic, evidence-only answer when model synthesis fails."""
+def _mark_unverified(answer: str, verification: dict) -> str:
+    """Label an answer the verifier rejected or could not check.
+
+    The small local verifier also rejects correct answers, so the caller gets the
+    answer and the reason instead of nothing. The label comes first so it
+    survives truncated summaries.
+    """
+    if verification.get("passed") is False:
+        reason = " ".join(str(verification.get("rationale") or "no reason given").split())[:400]
+        label = f"[NOT VERIFIED: the checker rejected this answer. Its reason: {reason}"
+    else:
+        label = f"[NOT VERIFIED: the checker could not run ({verification.get('error', 'unknown error')})."
+    return f"{label} Check the answer against the source before using it.]\n\n{answer}"
+
+
+def _partial_answer_from_evidence(max_iter: int, tool_calls_made: list[dict], why: str = "") -> str:
+    """Return a deterministic, evidence-only answer when there is no usable model answer."""
     if not tool_calls_made:
         return ""
 
@@ -155,9 +171,9 @@ def _partial_answer_from_evidence(max_iter: int, tool_calls_made: list[dict]) ->
         evidence_lines.append(f"- {name} {arguments}: {result}")
 
     return (
-        f"Partial answer from tool evidence: the agent reached the {max_iter}-iteration "
-        "limit before model synthesis completed, but it did gather the following "
-        "repository evidence:\n"
+        "Partial answer from tool evidence: "
+        + (why or f"the agent reached the {max_iter}-iteration limit before model synthesis completed")
+        + ", but it did gather the following repository evidence:\n"
         + "\n".join(evidence_lines)
     )
 
@@ -166,7 +182,7 @@ def _evidence_coverage(required_paths: list[str], tool_calls_made: list[dict]) -
     """Report whether a delegated investigation read every required source file."""
     required = list(dict.fromkeys(path.strip("/") for path in required_paths if path.strip("/")))
     inspected = {
-        str(call.get("arguments", {}).get("file", "")).strip("/")
+        str(call.get("corrected_path") or call.get("arguments", {}).get("file", "")).strip("/")
         for call in tool_calls_made
         if call.get("name") == "read_file"
         and str(call.get("result", "")).strip()
@@ -214,6 +230,11 @@ def _build_system_prompt(tool_defs: list[dict], custom_prompt: str | None = None
         parts.append(
             "When the task supplies an exact repository-relative file path, "
             "call read_file directly; discovery is unnecessary."
+        )
+    if "read_file" in names and "grep" in names:
+        parts.append(
+            "Do not page through a large file. Use its definition list or grep it for "
+            "the names in the task, then read_file at the matching offset."
         )
     if "update_plan" in names:
         parts.append(
@@ -402,9 +423,9 @@ async def run_agent(
     evidence_coverage = _evidence_coverage(required_paths, tool_calls_made)
     if stopped_reason == "final_answer" and not evidence_coverage["complete"]:
         stopped_reason = "coverage_incomplete"
-        final_answer = _partial_answer_from_evidence(max_iter, tool_calls_made) or _inconclusive_answer(
-            max_iter, tool_calls_made
-        )
+        final_answer = _partial_answer_from_evidence(
+            max_iter, tool_calls_made, "the agent answered without reading every required file"
+        ) or _inconclusive_answer(max_iter, tool_calls_made)
 
     verification: dict = {}
     if stopped_reason == "final_answer" and final_answer:
@@ -436,17 +457,16 @@ async def run_agent(
                 log.info("agent_runner repair_verifier passed=%s", verification.get("passed"))
 
             if not verification.get("passed"):
-                stopped_reason = "verification_failed"
-                final_answer = _partial_answer_from_evidence(max_iter, tool_calls_made) or _inconclusive_answer(
-                    max_iter, tool_calls_made
+                # The second check can fail to run at all; that is not a rejection.
+                stopped_reason = (
+                    "verification_failed" if verification.get("passed") is False else "verification_unavailable"
                 )
+                final_answer = _mark_unverified(final_answer, verification)
         elif verification.get("passed") is not True:
-            # A verifier outage is not evidence that the answer is correct. Do not
-            # return a model-generated conclusion as a completed work product.
+            # A verifier outage is not evidence that the answer is correct, so it
+            # is never returned as a completed work product.
             stopped_reason = "verification_unavailable"
-            final_answer = _partial_answer_from_evidence(max_iter, tool_calls_made) or _inconclusive_answer(
-                max_iter, tool_calls_made
-            )
+            final_answer = _mark_unverified(final_answer, verification)
 
     log.info("agent_runner done stopped=%s iterations=%d tool_calls=%d dur=%.1fs",
              stopped_reason, iterations_done, len(tool_calls_made), time.monotonic() - t_start)
@@ -803,6 +823,8 @@ async def _execute_loop(
                 # Full text (tool_registry already caps it) for repeat-call
                 # hints; run_agent strips it before returning.
                 "evidence":  serialized,
+                # The file really read, so evidence coverage never credits a wrong path.
+                **({"corrected_path": result.corrected_path} if result.corrected_path else {}),
             })
             messages.append({"role": "tool", "content": serialized})
     else:

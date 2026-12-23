@@ -277,7 +277,9 @@ async def test_read_file_offset_and_limit():
     lines = result.data.splitlines()
     assert lines[0] == "    5\tline5"
     assert lines[2] == "    7\tline7"
-    assert lines[3] == "...[showing lines 5-7 of 20; call read_file with offset=8 to continue]"
+    assert lines[3].startswith("...[showing lines 5-7 of 20.")
+    assert "grep this file" in lines[3]
+    assert "offset=" not in lines[3]      # the model copies a given offset and pages on
     assert len(lines) == 4
 
 
@@ -295,7 +297,6 @@ async def test_read_file_numbers_lines_and_stops_at_result_limit(monkeypatch):
     assert lines[0] == "    1\tline1"
     assert lines[-1].startswith("...[showing lines 1-")
     shown = int(lines[-1].split("-", 1)[1].split(" ", 1)[0])
-    assert f"offset={shown + 1}" in lines[-1]
     assert len(lines) == shown + 1
 
 
@@ -321,7 +322,7 @@ async def test_read_file_cuts_a_single_oversized_line(monkeypatch):
 
     first, footer = result.data.splitlines()
     assert first.endswith("...[line truncated]")
-    assert "offset=2" in footer
+    assert "showing lines 1-1 of 2" in footer
 
 
 @pytest.mark.asyncio
@@ -354,8 +355,8 @@ async def test_grep_missing_pattern():
 
 
 @pytest.mark.asyncio
-async def test_grep_no_matches():
-    with patch("app.tool_registry.safe_resolve", return_value=Path("/repos/owner/repo")), \
+async def test_grep_no_matches(tmp_path):
+    with patch("app.tool_registry.safe_resolve", return_value=tmp_path), \
          patch("app.tool_registry.walk_repo", return_value=[Path("/repos/owner/repo/app.py")]), \
          patch("app.tool_registry._read_file", return_value="hello world"), \
          patch("app.tool_registry.grep_pattern", return_value=[]):
@@ -365,8 +366,9 @@ async def test_grep_no_matches():
 
 
 @pytest.mark.asyncio
-async def test_grep_returns_formatted_hits():
-    with patch("app.tool_registry.safe_resolve", return_value=Path("/repos/owner/repo")), \
+async def test_grep_returns_formatted_hits(tmp_path, monkeypatch):
+    monkeypatch.setattr("app.tool_registry.config.REPO_ROOT", tmp_path)
+    with patch("app.tool_registry.safe_resolve", return_value=tmp_path), \
          patch("app.tool_registry.walk_repo", return_value=[Path("/repos/owner/repo/main.py")]), \
          patch("app.tool_registry._read_file", return_value="async def run_agent():"), \
          patch("app.tool_registry.grep_pattern", return_value=["async def run_agent():"]), \
@@ -629,3 +631,110 @@ def test_find_candidates_prefers_same_name_elsewhere_in_repo(monkeypatch, tmp_pa
     assert candidates[0] == "owner/repo/engine/mcp_server.py"
     assert "owner/repo/engine/app/main.py" in candidates
     assert not any(c.endswith(("__pycache__", ".env")) for c in candidates)
+
+
+# ── Large files: definitions first, then search ────────────────────────────────
+
+@pytest.fixture
+def repo(monkeypatch, tmp_path):
+    from app import config
+
+    monkeypatch.setattr(config, "REPO_ROOT", tmp_path)
+    root = tmp_path / "owner" / "repo"
+    (root / "engine" / "app").mkdir(parents=True)
+    (root / "tests").mkdir()
+    body = [f"def func_{n}():\n    value = {n}\n    return value\n" for n in range(200)]
+    (root / "engine" / "app" / "big.py").write_text("\n".join(body))
+    (root / "engine" / "app" / "small.py").write_text("def only():\n    return 1\n")
+    (root / "engine" / "conftest.py").write_text("x = 1\n")
+    (root / "tests" / "conftest.py").write_text("x = 2\n")
+    return root
+
+
+@pytest.mark.asyncio
+async def test_first_read_of_a_large_file_lists_definitions(repo, monkeypatch):
+    monkeypatch.setattr("app.tool_registry.config.AGENT_TOOL_RESULT_MAX_CHARS", 3000)
+    path = "owner/repo/engine/app/big.py"
+
+    first = await execute_tool("read_file", {"file": path})
+    assert first.data.startswith("    1\tdef func_0")
+    assert "definitions in this file" in first.data
+    assert "5 func_1," in first.data
+    assert "use grep" in first.data          # 200 names do not fit
+    assert len(first.data) < 3000 + 500      # list counts against the limit; footers do not
+
+    later = await execute_tool("read_file", {"file": path, "offset": 100})
+    assert "definitions in this file" not in later.data
+    assert "grep this file" in later.data
+
+
+@pytest.mark.asyncio
+async def test_small_file_is_returned_whole_without_a_definition_list(repo):
+    result = await execute_tool("read_file", {"file": "owner/repo/engine/app/small.py"})
+    assert result.data == "    1\tdef only():\n    2\t    return 1"
+
+
+def test_outline_drops_nested_definitions_before_top_level_ones():
+    from app.tool_registry import _outline
+
+    lines = ["class Service:", "    def first(self):", "    def second(self):", "def main():"]
+    assert _outline(lines, 200) == "1 Service, 2 first, 3 second, 4 main"
+    assert _outline(lines, 20) == "1 Service, 4 main"
+    assert _outline(["just text"], 200) == ""
+
+
+@pytest.mark.asyncio
+async def test_grep_on_one_file_reports_line_numbers_read_file_accepts(repo):
+    path = "owner/repo/engine/app/big.py"
+    hits = await execute_tool("grep", {"pattern": "def func_150", "path": path})
+    assert hits.data == f"{path}:601: def func_150():"
+    page = await execute_tool("read_file", {"file": path, "offset": 601, "limit": 1})
+    assert page.data.startswith("  601\tdef func_150():")
+
+
+# ── Wrong paths ────────────────────────────────────────────────────────────────
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("tool", "arguments"), [
+    ("read_file", {"file": "owner/repo/engine/small.py"}),
+    ("grep", {"pattern": "only", "path": "owner/repo/engine/small.py"}),
+    ("find_in_code", {"query": "only", "path": "owner/repo/engine/small.py"}),
+    ("scan_directory", {"path": "owner/repo/engine/small.py"}),
+])
+async def test_wrong_path_with_one_match_is_corrected_and_says_so(repo, tool, arguments):
+    result = await execute_tool(tool, arguments)
+    assert result.ok is True
+    assert result.corrected_path == "owner/repo/engine/app/small.py"
+    assert result.data.startswith("Note: 'owner/repo/engine/small.py' does not exist.")
+    assert "owner/repo/engine/app/small.py" in result.data
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("tool", "arguments"), [
+    ("read_file", {"file": "owner/repo/engine/app/conftest.py"}),     # two files with this name
+    ("read_file", {"file": "owner/repo/engine/app/nothing.py"}),      # none
+    ("read_file", {"file": "owner/repo/engine/engine"}),              # the only match is a directory
+    ("grep", {"pattern": "x", "path": "owner/repo/app/conftest.py"}),
+    ("find_in_code", {"query": "x", "path": "owner/repo/app/conftest.py"}),
+])
+async def test_wrong_path_without_exactly_one_match_is_not_guessed(repo, tool, arguments):
+    result = await execute_tool(tool, arguments)
+    assert result.ok is False
+    assert result.error_type == "needs_confirmation"
+    assert result.corrected_path is None
+    assert result.candidates
+
+
+@pytest.mark.asyncio
+async def test_path_correction_cannot_reach_secrets_or_leave_the_repository(repo, tmp_path):
+    (repo / "engine" / "app" / ".env").write_text("SECRET=1")
+    outside = tmp_path.parent / f"{tmp_path.name}-outside.py"
+    outside.write_text("SECRET=2")
+    (repo / "engine" / "app" / "linked.py").symlink_to(outside)
+    try:
+        for file in ("owner/repo/engine/.env", "owner/repo/engine/linked.py", "owner/other/small.py"):
+            result = await execute_tool("read_file", {"file": file})
+            assert result.ok is False
+            assert "SECRET" not in result.data
+    finally:
+        outside.unlink()

@@ -11,7 +11,7 @@ Arcade.dev pattern compliance:
 - Dependency Hint: descriptions embed "call X before Y" guidance
 - Smart Defaults: path defaults documented; omit = search all repos
 - Recovery Guide: errors include error_type, retryable flag, and recovery_hint
-- Progressive Detail: read_file supports offset/limit for paging large files
+- Progressive Detail: read_file lists a large file's definitions and supports offset/limit
 - Health Check: health_check tool verifies engine availability
 - Permission Gate: all file paths go through safe_resolve()
 - Token-Efficient Response: results truncated to AGENT_TOOL_RESULT_MAX_CHARS
@@ -34,7 +34,7 @@ from .inference import inference
 from .logger import log
 from .repo_reader import read_file as _read_file
 from .repo_reader import rel_path, safe_resolve, walk_repo
-from .search_worker import find_in_repo, grep_pattern
+from .search_worker import find_in_repo, grep_pattern, list_definitions
 
 
 # ── Result envelope ────────────────────────────────────────────────────────────
@@ -47,6 +47,7 @@ class ToolResult:
     retryable: bool = False
     recovery_hint: str | None = None
     candidates: list[str] = field(default_factory=list)
+    corrected_path: str | None = None   # path actually used when the requested one did not exist
 
 
 # ── Tool metadata / scopes ─────────────────────────────────────────────────────
@@ -112,21 +113,103 @@ def _find_candidates(resolved: Path, is_file: bool = False) -> list[str]:
     return list(dict.fromkeys(candidates))[:10]
 
 
+def _only_match(resolved: Path, want: str) -> Path | None:
+    """The one same-named file/directory in the repository, or None if there is not exactly one.
+
+    want is "file", "dir" or "any". The match goes back through safe_resolve(),
+    so a correction can never reach a path that could not be requested directly.
+    """
+    matches = _same_name_in_repo(resolved)
+    if len(matches) != 1:
+        return None
+    try:
+        match = safe_resolve(matches[0])
+    except HTTPException:
+        return None
+    if (want == "file" and not match.is_file()) or (want == "dir" and not match.is_dir()):
+        return None
+    return match
+
+
+async def _correct_or_suggest(requested: str, resolved: Path, want: str) -> tuple[Path, str | None, ToolResult | None]:
+    """For a path that may not exist: (path to use, corrected path or None, error or None)."""
+    if resolved.exists():
+        return resolved, None, None
+    match = await asyncio.to_thread(_only_match, resolved, want)
+    if match is not None:
+        corrected = rel_path(match)
+        log.debug("tool path corrected requested=%s used=%s", requested, corrected)
+        return match, corrected, None
+    candidates = await asyncio.to_thread(_find_candidates, resolved, is_file=want == "file")
+    hint = (f"'{requested}' does not exist. Did you mean one of: {candidates[:5]}?"
+            if candidates else f"'{requested}' does not exist.")
+    kind = "file" if want == "file" else "path"
+    return resolved, None, ToolResult(
+        ok=False, data=f"{kind} not found: '{requested}'",
+        error_type="needs_confirmation", retryable=True,
+        recovery_hint=hint, candidates=candidates,
+    )
+
+
+def _ok(data: str, requested: str = "", corrected: str | None = None) -> ToolResult:
+    """A successful result that says so when a different path was used."""
+    if corrected:
+        data = (
+            f"Note: '{requested}' does not exist. Used '{corrected}', the only match "
+            f"for that name in the repository. Cite that path.\n{data}"
+        )
+    return ToolResult(ok=True, data=data, corrected_path=corrected)
+
+
 def _truncate(text: str) -> str:
     limit = config.AGENT_TOOL_RESULT_MAX_CHARS
     if len(text) <= limit:
         return text
-    return text[:limit] + f"\n...[truncated — {len(text) - limit} chars omitted. Use read_file with offset/limit to page.]"
+    return text[:limit] + f"\n...[truncated — {len(text) - limit} chars omitted. Narrow the path or the search to see the rest.]"
+
+
+def _outline(lines: list[str], max_chars: int) -> str:
+    """'line name' for each definition, dropping the most nested ones until it fits."""
+    definitions = list_definitions(lines)
+    while definitions:
+        text = ", ".join(f"{line} {name}" for line, _, name in definitions)
+        if len(text) <= max_chars:
+            return text
+        deepest = max(indent for _, indent, _ in definitions)
+        if deepest == min(indent for _, indent, _ in definitions):
+            cut = text[:max_chars].rsplit(", ", 1)[0]
+            return f"{cut}, and more (use grep)"
+        definitions = [item for item in definitions if item[1] < deepest]
+    return ""
 
 
 def _numbered_lines(lines: list[str], start: int, end: int) -> str:
     """Render lines[start:end] with 1-indexed line numbers within the result limit.
 
     Numbers let the agent cite exact lines and the verifier check them. When the
-    output stops before EOF, the footer names the offset to continue from.
+    output stops before EOF, the footer says to search for the part that matters.
+    It names no next offset: the model copies one if given, and pages through the
+    whole file. The first read of such a file also lists its definitions.
     """
-    limit = config.AGENT_TOOL_RESULT_MAX_CHARS
     end = min(end, len(lines))
+    out, last = _fit_lines(lines, start, end, config.AGENT_TOOL_RESULT_MAX_CHARS)
+    if last >= len(lines):
+        return "\n".join(out)
+
+    outline = _outline(lines, config.AGENT_TOOL_RESULT_MAX_CHARS // 3) if start == 0 else ""
+    if outline:
+        out, last = _fit_lines(lines, start, end, config.AGENT_TOOL_RESULT_MAX_CHARS - len(outline))
+        out.append(f"...[definitions in this file, as 'line name': {outline}]")
+    out.append(
+        f"...[showing lines {start + 1}-{last} of {len(lines)}. To reach a specific part, "
+        + ("pick its line from the definitions above or " if outline else "")
+        + "grep this file, then call read_file with offset set to that line]"
+    )
+    return "\n".join(out)
+
+
+def _fit_lines(lines: list[str], start: int, end: int, limit: int) -> tuple[list[str], int]:
+    """Numbered lines[start:end] that fit in limit characters, and the last line shown."""
     out: list[str] = []
     used = 0
     last = start
@@ -139,12 +222,7 @@ def _numbered_lines(lines: list[str], start: int, end: int) -> str:
         out.append(rendered)
         used += len(rendered) + 1
         last = index + 1
-    if last < len(lines):
-        out.append(
-            f"...[showing lines {start + 1}-{last} of {len(lines)}; "
-            f"call read_file with offset={last + 1} to continue]"
-        )
-    return "\n".join(out)
+    return out, last
 
 
 # ── Tool schemas (OpenAI / Ollama / MCP compatible) ────────────────────────────
@@ -213,7 +291,8 @@ _READ_SCHEMA = {
             "Call this directly when the task provides an exact repository-relative file path. "
             "Otherwise use scan_directory or find_in_code first to identify the file. "
             "Each line is prefixed with its 1-indexed line number; cite those numbers. "
-            "Long output ends with the offset to continue from — use offset and limit to page. "
+            "A large file comes back in part, with a list of its definitions and their lines: "
+            "grep the file or use that list, then read from the right offset instead of paging. "
             "Path must use 'owner/repo/path/to/file.ext' format."
         ),
         "parameters": {
@@ -245,7 +324,7 @@ _GREP_SCHEMA = {
             "Search for a regex pattern across files in a path, returning all matching lines. "
             "Use for precise pattern matching: function signatures, import statements, specific strings. "
             "For concept/keyword search, prefer find_in_code. "
-            "Pattern is case-insensitive regex. Returns 'filepath: matching line' per hit."
+            "Pattern is case-insensitive regex. Returns 'filepath:line: matching line' per hit."
         ),
         "parameters": {
             "type": "object",
@@ -256,7 +335,7 @@ _GREP_SCHEMA = {
                 },
                 "path": {
                     "type": "string",
-                    "description": "Directory to search. Format: 'owner/repo/subdir'. Optional.",
+                    "description": "Directory or single file to search. Format: 'owner/repo/subdir'. Optional.",
                 },
             },
             "required": ["pattern"],
@@ -363,19 +442,15 @@ async def _exec_scan_directory(arguments: dict) -> ToolResult:
                           recovery_hint=f"Expected 'owner/repo/subdir', got '{path}'")
     except Exception as e:
         return ToolResult(ok=False, data=str(e), error_type="engine_down", retryable=True)
-    if not base.exists():
-        candidates = await asyncio.to_thread(_find_candidates, base, is_file=False)
-        hint = (f"'{path}' does not exist. Did you mean one of: {candidates[:5]}?"
-                if candidates else f"'{path}' does not exist.")
-        return ToolResult(ok=False, data=f"path not found: '{path}'",
-                          error_type="needs_confirmation", retryable=True,
-                          recovery_hint=hint, candidates=candidates)
+    base, corrected, error = await _correct_or_suggest(path, base, "any")
+    if error:
+        return error
     paths = await asyncio.to_thread(lambda: [rel_path(f) for f in walk_repo(base)])
-    listing = {"path": path, "files": paths, "count": len(paths)}
+    listing = {"path": corrected or path, "files": paths, "count": len(paths)}
     if base.is_file():
         listing["note"] = "path is a file, not a directory; call read_file to read it"
     result = json.dumps(listing, indent=2)
-    return ToolResult(ok=True, data=_truncate(result))
+    return _ok(_truncate(result), path, corrected)
 
 
 async def _exec_find_in_code(arguments: dict) -> ToolResult:
@@ -383,8 +458,13 @@ async def _exec_find_in_code(arguments: dict) -> ToolResult:
     path = arguments.get("path", ".")
     if not query:
         return ToolResult(ok=False, data="'query' is required", error_type="invalid_input")
+    corrected = None
     try:
-        matches = await asyncio.to_thread(find_in_repo, query, base_path=path)
+        if path and path != ".":
+            _, corrected, error = await _correct_or_suggest(path, safe_resolve(path), "any")
+            if error:
+                return error
+        matches = await asyncio.to_thread(find_in_repo, query, base_path=corrected or path)
     except HTTPException as e:
         return ToolResult(ok=False, data=f"path rejected — {e.detail}",
                           error_type="path_rejected",
@@ -392,7 +472,8 @@ async def _exec_find_in_code(arguments: dict) -> ToolResult:
     except Exception as e:
         return ToolResult(ok=False, data=str(e), error_type="engine_down", retryable=True)
     if not matches:
-        return ToolResult(ok=True, data=f"[no matches for '{query}' in '{path}']")
+        return ToolResult(ok=True, data=f"[no matches for '{query}' in '{corrected or path}']",
+                          corrected_path=corrected)
     lines = []
     for m in matches:
         where = f"{m['path']}:{m['line_no']}"
@@ -401,7 +482,7 @@ async def _exec_find_in_code(arguments: dict) -> ToolResult:
         lines.append(f"{where}: {m['line'][:120]}")
         for extra in m.get("also", []):
             lines.append(f"{m['path']}:{extra['line_no']}: {extra['line'][:120]}")
-    return ToolResult(ok=True, data=_truncate("\n".join(lines)))
+    return _ok(_truncate("\n".join(lines)), path, corrected)
 
 
 async def _exec_read_file(arguments: dict) -> ToolResult:
@@ -420,13 +501,9 @@ async def _exec_read_file(arguments: dict) -> ToolResult:
                           recovery_hint=f"Expected 'owner/repo/path/to/file.py', got '{file}'")
     except Exception as e:
         return ToolResult(ok=False, data=str(e), error_type="engine_down", retryable=True)
-    if not resolved.exists():
-        candidates = await asyncio.to_thread(_find_candidates, resolved, is_file=True)
-        hint = (f"'{file}' not found. Did you mean one of: {candidates[:5]}?"
-                if candidates else f"'{file}' not found.")
-        return ToolResult(ok=False, data=f"file not found: '{file}'",
-                          error_type="needs_confirmation", retryable=True,
-                          recovery_hint=hint, candidates=candidates)
+    resolved, corrected, error = await _correct_or_suggest(file, resolved, "file")
+    if error:
+        return error
     # When paging past the first block, request enough bytes to cover the offset.
     needed_bytes = max(config.MAX_FILE_BYTES, (offset + int(limit or 200)) * 300)
     content = _read_file(resolved, max_bytes=min(needed_bytes, 2_000_000))
@@ -447,7 +524,7 @@ async def _exec_read_file(arguments: dict) -> ToolResult:
             ),
         )
     end = (start + int(limit)) if limit else len(lines)
-    return ToolResult(ok=True, data=_numbered_lines(lines, start, end))
+    return _ok(_numbered_lines(lines, start, end), file, corrected)
 
 
 def _grep_files(base: Path, pattern: str) -> list[str]:
@@ -456,7 +533,7 @@ def _grep_files(base: Path, pattern: str) -> list[str]:
         content = _read_file(f)
         if not content:
             continue
-        results.extend(f"{rel_path(f)}: {hit}" for hit in grep_pattern(content, pattern))
+        results.extend(f"{rel_path(f)}:{hit}" for hit in grep_pattern(content, pattern))
         if len(results) >= config.MAX_SNIPPETS_PER_QUERY:
             break
     return results
@@ -475,10 +552,14 @@ async def _exec_grep(arguments: dict) -> ToolResult:
                           recovery_hint=f"Expected 'owner/repo/subdir', got '{path}'")
     except Exception as e:
         return ToolResult(ok=False, data=str(e), error_type="engine_down", retryable=True)
+    base, corrected, error = await _correct_or_suggest(path, base, "any")
+    if error:
+        return error
     results = await asyncio.to_thread(_grep_files, base, pattern)
     if not results:
-        return ToolResult(ok=True, data=f"[no matches for pattern '{pattern}' in '{path}']")
-    return ToolResult(ok=True, data=_truncate("\n".join(results)))
+        return ToolResult(ok=True, data=f"[no matches for pattern '{pattern}' in '{corrected or path}']",
+                          corrected_path=corrected)
+    return _ok(_truncate("\n".join(results)), path, corrected)
 
 
 async def _exec_health_check(arguments: dict) -> ToolResult:

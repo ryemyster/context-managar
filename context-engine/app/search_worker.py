@@ -16,6 +16,16 @@ _DEFINITION = re.compile(
 )
 
 
+def list_definitions(lines: list[str]) -> list[tuple[int, int, str]]:
+    """(1-indexed line, indent, name) of every def/class/function in lines."""
+    found = []
+    for i, line in enumerate(lines):
+        match = _DEFINITION.match(line)
+        if match:
+            found.append((i + 1, len(match.group(1) or match.group(3) or ""), match.group(2) or match.group(4)))
+    return found
+
+
 def enclosing_definition(lines: list[str], index: int) -> tuple[str, int] | None:
     """(name, 1-indexed line) of the def/class/function containing lines[index].
 
@@ -114,9 +124,9 @@ def extract_imports(content: str) -> list[str]:
 
 
 def grep_pattern(content: str, pattern: str) -> list[str]:
-    """Find all lines matching a regex pattern. Returns matched lines."""
+    """Find all lines matching a regex pattern. Returns "line_no: line" per match."""
     try:
         rx = re.compile(pattern, re.IGNORECASE | re.MULTILINE)
-        return [line.strip() for line in content.splitlines() if rx.search(line)]
+        return [f"{i}: {line.strip()}" for i, line in enumerate(content.splitlines(), 1) if rx.search(line)]
     except re.error:
         return []
