@@ -69,9 +69,9 @@ if [[ ! -d "$VENV" ]]; then
   "$PYTHON_BIN" -m venv "$VENV"
 fi
 
-# The MCP adapter imports the REST application's tool registry and models, so
-# it also needs the shared application dependencies (not only the MCP SDK).
-"$PYTHON" -m pip install -q -r "$ROOT/context-engine/requirements.txt"
+# requirements-mcp.txt is complete on its own. Do not also install
+# requirements.txt here: its older pydantic and uvicorn pins conflict with the
+# MCP SDK, so pip would downgrade them, report errors, then upgrade them again.
 "$PYTHON" -m pip install -q -r "$ROOT/context-engine/requirements-mcp.txt"
 
 mkdir -p "$(dirname "$PLIST")" "$(dirname "$LOG")"
