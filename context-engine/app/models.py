@@ -288,7 +288,7 @@ class LogLevelResponse(BaseModel):
 
 class AgentRunResponse(BaseModel):
     run_id: str
-    status: str                      # "running" | "verified" | "partial" | "blocked" | "failed"
+    status: str                      # "running" | "verified" | "partial" | "blocked" | "failed" | "error"
     task: str
     final_answer: str = ""
     tool_calls_made: list[dict] = []

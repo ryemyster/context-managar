@@ -84,6 +84,8 @@ OLLAMA_AGENT_NUM_PREDICT    = int(os.getenv("OLLAMA_AGENT_NUM_PREDICT",      "40
 OLLAMA_AGENT_VERIFY_NUM_PREDICT = int(os.getenv("OLLAMA_AGENT_VERIFY_NUM_PREDICT", "400"))  # verifier JSON output; 200 cut off a 9b model's rationale
 AGENT_MAX_ITERATIONS        = int(os.getenv("AGENT_MAX_ITERATIONS",          "10"))     # max think→act cycles before forced stop
 AGENT_MAX_REPAIR_ITERATIONS = int(os.getenv("AGENT_MAX_REPAIR_ITERATIONS",   "3"))      # max tool cycles in the single repair pass after a failed verification
+# Runs that end this way return their answer marked "not verified", and it never enters agent memory.
+UNVERIFIED_STOP_REASONS = frozenset({"verification_failed", "verification_unavailable"})
 AGENT_TOOL_RESULT_MAX_CHARS = int(os.getenv("AGENT_TOOL_RESULT_MAX_CHARS",   "3000"))   # truncate tool results to protect context window
 AGENT_EVIDENCE_MAX_CHARS    = int(os.getenv("AGENT_EVIDENCE_MAX_CHARS",      "20000"))  # conversation and tool evidence shown to every agent step, newest first; cut further when the loaded context is smaller
 

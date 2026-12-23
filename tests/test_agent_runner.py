@@ -955,7 +955,9 @@ async def test_run_agent_verification_failed_when_repair_also_fails():
         result = await run_agent("Find routes", max_iterations=5)
 
     assert result.stopped_reason == "verification_failed"
-    assert result.final_answer.startswith("[agent completed 5 iterations")
+    assert result.final_answer.startswith("[NOT VERIFIED: the checker rejected this answer.")
+    assert "Still no evidence." in result.final_answer
+    assert result.final_answer.endswith("Still bad.")     # the repaired answer, not the first one
     assert result.verification.get("passed") is False
     assert result.verification.get("repaired") is True
 
@@ -977,6 +979,7 @@ async def test_run_agent_does_not_reverify_when_repair_pass_errors():
 
     assert mock_verify.await_count == 1
     assert result.stopped_reason == "verification_failed"
+    assert result.final_answer.endswith("Bad answer.")
     assert "repaired" not in result.verification
 
 
@@ -992,7 +995,7 @@ def test_synthesis_timeout_uses_call_limit_bounded_by_budget(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_run_agent_verifier_outage_returns_diagnostic_not_candidate_answer():
+async def test_run_agent_verifier_outage_labels_the_answer():
     final_msg = {"role": "assistant", "content": "Invented conclusion.", "tool_calls": []}
 
     with patch("app.agent_runner.inference.chat_with_tools", new_callable=AsyncMock) as mock_chat, \
@@ -1005,8 +1008,8 @@ async def test_run_agent_verifier_outage_returns_diagnostic_not_candidate_answer
         result = await run_agent("Find routes", max_iterations=1)
 
     assert result.stopped_reason == "verification_unavailable"
-    assert "Invented conclusion." not in result.final_answer
-    assert result.final_answer.startswith("[agent completed 1 iterations")
+    assert result.final_answer.startswith("[NOT VERIFIED: the checker could not run (parse_failed)")
+    assert result.final_answer.endswith("Invented conclusion.")
 
 
 @pytest.mark.asyncio
@@ -1090,6 +1093,15 @@ async def test_run_agent_model_override_reaches_primary_selection():
         await run_agent("Read a.py", tools=["read_file"], max_iterations=3, model="override-model")
 
     assert all(call.kwargs["model"] == "override-model" for call in mock_select.await_args_list)
+
+
+def test_evidence_coverage_credits_the_file_really_read():
+    from app.agent_runner import _evidence_coverage
+
+    calls = [{"name": "read_file", "arguments": {"file": "o/r/wrong/a.py"},
+              "corrected_path": "o/r/a.py", "result": "Note: ..."}]
+    assert _evidence_coverage(["o/r/a.py"], calls)["complete"] is True
+    assert _evidence_coverage(["o/r/wrong/a.py"], calls)["complete"] is False
 
 
 @pytest.mark.asyncio

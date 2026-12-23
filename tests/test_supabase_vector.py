@@ -155,3 +155,23 @@ async def test_memory_search_merges_past_runs_by_similarity(table):
     assert [(row["path"], row["similarity"]) for row in rows] == [
         ("agent_run://1", 0.9), ("a.py", 0.7), ("a.py", 0.6),
     ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("stopped_reason", "remembered"), [
+    ("final_answer", True),
+    ("verification_failed", False),
+    ("verification_unavailable", False),
+])
+async def test_unverified_answers_stay_out_of_memory(table, tmp_path, stopped_reason, remembered):
+    record = tmp_path / "run.json"
+    record.write_text(json.dumps({
+        "event_id": "run-1", "tool": "agents/run",
+        "response": {"stopped_reason": stopped_reason, "final_answer": "The limit is 42."},
+    }))
+    assert await sv.store_artifact_record(str(record), source_type="agent_run") == []
+
+    stored = "".join(row["chunk"] for row in table.rows.values())
+    assert stopped_reason in stored
+    assert ("The limit is 42." in stored) is remembered
+    assert "The limit is 42." in record.read_text()     # the caller's copy is untouched

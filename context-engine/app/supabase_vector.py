@@ -385,6 +385,10 @@ async def store_artifact_record(record_path: str, *, source_type: str = "artifac
         event_id = record.get("event_id") or path.stem
         tool = record.get("tool") or "unknown"
         vector_path = f"{source_type}://{tool}/{event_id}"
+        response = record.get("response")
+        if isinstance(response, dict) and response.get("stopped_reason") in config.UNVERIFIED_STOP_REASONS:
+            # Memory is injected into later runs, so a rejected answer must not enter it.
+            response = {**response, "final_answer": "[withheld: this answer was not verified]"}
         searchable = json.dumps(
             {
                 "source_type": source_type,
@@ -392,7 +396,7 @@ async def store_artifact_record(record_path: str, *, source_type: str = "artifac
                 "tool": tool,
                 "status": record.get("status"),
                 "request": record.get("request"),
-                "response": record.get("response"),
+                "response": response,
             },
             sort_keys=True,
             default=str,
