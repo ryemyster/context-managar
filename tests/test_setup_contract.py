@@ -10,7 +10,7 @@ import pytest
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "context-engine"))
 
 from app import config
-from app.main import setup
+from app.routes.health import setup
 
 
 @pytest.mark.asyncio
@@ -26,9 +26,9 @@ async def test_setup_is_context_safe_operational_playbook():
         base_url="http://localhost:8088/",
         url=SimpleNamespace(scheme="http", netloc="localhost:8088"),
     )
-    with patch("app.main.inference.list_models", new_callable=AsyncMock, return_value=models), \
-         patch("app.main.inference.list_embedding_models", new_callable=AsyncMock, return_value=models), \
-         patch("app.main.supabase_vector.is_available", new_callable=AsyncMock, return_value=True):
+    with patch("app.routes.health.inference.list_models", new_callable=AsyncMock, return_value=models), \
+         patch("app.routes.health.inference.list_embedding_models", new_callable=AsyncMock, return_value=models), \
+         patch("app.routes.health.supabase_vector.is_available", new_callable=AsyncMock, return_value=True):
         body = await setup(request)
 
     assert body.startswith("# Context Engine Usage Guide")

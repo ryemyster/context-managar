@@ -3,13 +3,14 @@ import os
 import sys
 import tempfile
 from pathlib import Path
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock
 
 import pytest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "context-engine"))
 
-from app import config, main
+from app import config
+from app.routes import health as health_routes
 from app.metrics import metrics
 
 
@@ -28,21 +29,21 @@ async def test_health_reports_round_trip_dependency_checks(monkeypatch):
         original_output = config.OUTPUT_DIR
         config.OUTPUT_DIR = Path(tmp)
         try:
-            monkeypatch.setattr(main.inference, "list_models", AsyncMock(return_value=[
+            monkeypatch.setattr(health_routes.inference, "list_models", AsyncMock(return_value=[
                 config.OLLAMA_MODEL,
                 config.OLLAMA_REASON_MODEL,
                 config.OLLAMA_AGENT_MODEL,
             ]))
-            monkeypatch.setattr(main.inference, "list_embedding_models", AsyncMock(return_value=[
+            monkeypatch.setattr(health_routes.inference, "list_embedding_models", AsyncMock(return_value=[
                 config.OLLAMA_EMBED_MODEL
             ]))
-            monkeypatch.setattr(main.inference, "embed", AsyncMock(return_value=[0.1, 0.2, 0.3]))
-            monkeypatch.setattr(main.supabase_vector, "is_supabase_reachable", AsyncMock(return_value=True))
-            monkeypatch.setattr(main.supabase_vector, "is_available", AsyncMock(return_value=True))
-            monkeypatch.setattr(main.supabase_vector, "vector_row_count", AsyncMock(return_value=42))
-            monkeypatch.setattr(main.supabase_vector, "search", AsyncMock(return_value=[{"path": "a"}]))
+            monkeypatch.setattr(health_routes.inference, "embed", AsyncMock(return_value=[0.1, 0.2, 0.3]))
+            monkeypatch.setattr(health_routes.supabase_vector, "is_supabase_reachable", AsyncMock(return_value=True))
+            monkeypatch.setattr(health_routes.supabase_vector, "is_available", AsyncMock(return_value=True))
+            monkeypatch.setattr(health_routes.supabase_vector, "vector_row_count", AsyncMock(return_value=42))
+            monkeypatch.setattr(health_routes.supabase_vector, "search", AsyncMock(return_value=[{"path": "a"}]))
 
-            body = await main.health()
+            body = await health_routes.health()
         finally:
             config.OUTPUT_DIR = original_output
 
@@ -98,7 +99,7 @@ async def test_stats_returns_rolling_metrics_and_context_note_counts():
                 encoding="utf-8",
             )
 
-            body = await main.stats()
+            body = await health_routes.stats()
         finally:
             config.OUTPUT_DIR = original_output
 

@@ -152,3 +152,32 @@ def write_record(
         "markdown": str(markdown_path) if markdown_path else None,
         "event_log": str(dirs["root"] / "events.jsonl"),
     }
+
+
+def close_interrupted_runs() -> int:
+    """Mark runs still "running" on disk as errors. Call at startup only: agent
+    runs live in the REST process, so none can be in progress then."""
+    closed = 0
+    for path in (config.OUTPUT_DIR / "records").glob("*.json"):
+        try:
+            text = path.read_text(encoding="utf-8")
+            if '"status": "running"' not in text:
+                continue
+            record = json.loads(text)
+        except (OSError, ValueError):
+            continue
+        if record.get("status") != "running":
+            continue
+        write_record(
+            event_id=record["event_id"],
+            tool=record["tool"],
+            request=record.get("request") or {},
+            response={
+                **(record.get("response") or {}),
+                "stopped_reason": "error",
+                "warnings": ["the service restarted before this run finished; run it again"],
+            },
+            status="error",
+        )
+        closed += 1
+    return closed

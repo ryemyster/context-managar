@@ -103,12 +103,17 @@ fi
 
 env_xml=""
 has_repo_root=0
+# This machine only, unless .env sets CONTEXT_ENGINE_HOST.
+HOST="127.0.0.1"
 while IFS= read -r line || [[ -n "$line" ]]; do
   parsed="$(parse_dotenv_line "$line")" || continue
   key="${parsed%%=*}"
   val="${parsed#*=}"
   # skip placeholder secrets
   [[ "$val" == "your-"* ]] && continue
+  if [[ "$key" == "CONTEXT_ENGINE_HOST" && -n "$val" ]]; then
+    HOST="$val"
+  fi
   if [[ "$key" == "REPO_ROOT" ]]; then
     has_repo_root=1
     if [[ "$val" == "/repo" ]]; then
@@ -123,6 +128,9 @@ if [[ "$has_repo_root" -eq 0 ]]; then
   env_xml+="    <string>${HOME}/Repos</string>"$'\n'
 fi
 echo "✓ environment loaded from .env"
+if [[ "$HOST" != "127.0.0.1" && "$HOST" != "localhost" ]]; then
+  echo "  ⚠  CONTEXT_ENGINE_HOST=$HOST exposes REST beyond this machine; set CONTEXT_ENGINE_API_KEY."
+fi
 
 cat > "$PLIST_PATH" << PLIST
 <?xml version="1.0" encoding="UTF-8"?>
@@ -140,7 +148,7 @@ cat > "$PLIST_PATH" << PLIST
     <string>uvicorn</string>
     <string>app.main:app</string>
     <string>--host</string>
-    <string>0.0.0.0</string>
+    <string>${HOST}</string>
     <string>--port</string>
     <string>${PORT}</string>
     <string>--workers</string>

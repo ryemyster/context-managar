@@ -10,12 +10,13 @@ import sys
 import os
 import asyncio
 
+import httpx
+
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..', 'context-engine'))
 
-from unittest.mock import AsyncMock, patch, MagicMock
+from unittest.mock import AsyncMock, patch
 from app import config
 from app.agent_runner import (
-    AgentResult,
     _build_repair_prompt,
     _build_system_prompt,
     _coerce_arguments,
@@ -23,7 +24,7 @@ from app.agent_runner import (
     _looks_like_tool_intent_answer,
     _normalize_tool_arguments,
     _recover_text_tool_calls,
-    _verifier_evidence_block,
+    _through_last_tool_result,
     _verify_answer,
     run_agent,
 )
@@ -273,7 +274,8 @@ async def test_run_agent_verifier_sees_full_tool_result_but_response_does_not():
 
     assert result.verification["passed"] is True
     assert "raise ValueError('Unsupported inference provider')" in captured[0]
-    assert '"file": "owner/repo/factory.py"' in captured[0]
+    assert "called read_file" in captured[0] and "owner/repo/factory.py" in captured[0]
+    assert "FINAL ANSWER:\nUnknown names raise ValueError." in captured[0]
     assert "evidence" not in result.tool_calls_made[0]
     assert len(result.tool_calls_made[0]["result"]) == 300
 
@@ -397,7 +399,6 @@ async def test_run_agent_filters_tools_denied_by_allowed_scopes():
         "find_in_code",
         "read_file",
         "grep",
-        "update_plan",
     ])
     mock_preflight.assert_not_called()
     assert result.memory_context_used is False
@@ -742,7 +743,8 @@ async def test_verify_answer_passed():
         result = await _verify_answer(
             task="Find routes",
             final_answer="There are 3 routes.",
-            tool_calls_made=[{"name": "scan_directory", "result": "found 3 .py files"}],
+            messages=[{"role": "tool", "content": "found 3 .py files"}],
+            tool_defs=[],
             plan_state={"goal": "Find routes"},
         )
 
@@ -768,7 +770,8 @@ async def test_verify_answer_failed_with_unsupported_claims():
         result = await _verify_answer(
             task="Find routes",
             final_answer="There are 3 routes and a websocket handler.",
-            tool_calls_made=[],
+            messages=[],
+            tool_defs=[],
             plan_state={},
         )
 
@@ -785,7 +788,7 @@ async def test_verify_answer_parse_failure_degrades_gracefully():
         new_callable=AsyncMock,
         return_value={"error": "parse_failed"},
     ):
-        result = await _verify_answer("task", "answer", [], {})
+        result = await _verify_answer("task", "answer", [], [], {})
 
     assert result["passed"] is None
     assert result["error"] == "parse_failed"
@@ -796,7 +799,7 @@ async def test_verify_answer_exception_returns_unavailable():
     """When the schema verifier raises, result degrades to verifier_unavailable."""
     with patch("app.agent_runner.inference.verify_agent_answer",
                new_callable=AsyncMock, side_effect=RuntimeError("connection refused")):
-        result = await _verify_answer("task", "answer", [], {})
+        result = await _verify_answer("task", "answer", [], [], {})
 
     assert result["passed"] is None
     assert result["error"] == "verifier_unavailable"
@@ -804,17 +807,13 @@ async def test_verify_answer_exception_returns_unavailable():
 
 @pytest.mark.asyncio
 async def test_verify_answer_timeout_degrades_gracefully():
-    """A stalled reasoning model must not hold a completed agent result."""
-
-    async def stalled_verifier(prompt, timeout=None):
-        await asyncio.sleep(1)
-        return {"passed": True}
-
-    with patch("app.agent_runner.config.OLLAMA_AGENT_VERIFY_TIMEOUT", 0.01), \
-         patch("app.agent_runner.inference.verify_agent_answer", side_effect=stalled_verifier):
-        result = await _verify_answer("task", "answer", [], {})
+    """A stalled verifier must not hold a completed agent result."""
+    with patch("app.agent_runner.inference.generation_provider.chat", new_callable=AsyncMock,
+               side_effect=httpx.ReadTimeout("slow")) as mock_chat:
+        result = await _verify_answer("task", "answer", [], [], {})
 
     assert result == {"passed": None, "error": "verifier_timeout"}
+    assert mock_chat.await_args.args[0].timeout == config.OLLAMA_AGENT_VERIFY_TIMEOUT
 
 
 @pytest.mark.asyncio
@@ -835,7 +834,8 @@ async def test_verify_answer_uses_plan_goal_when_present():
         await _verify_answer(
             task="generic task",
             final_answer="answer",
-            tool_calls_made=[],
+            messages=[],
+            tool_defs=[],
             plan_state={"goal": "specific goal from update_plan"},
         )
 
@@ -1060,42 +1060,17 @@ async def test_run_agent_repair_prompt_injected_as_user_message():
     assert "missing claim" in repair_user_msgs[0]["content"]
 
 
-# ── _verifier_evidence_block ──────────────────────────────────────────────────
+# ── verifier evidence ─────────────────────────────────────────────────────────
 
-def test_verifier_evidence_prefers_stored_evidence_over_preview():
-    block = _verifier_evidence_block([
-        {"name": "read_file", "arguments": {"file": "a.py"}, "result": "short", "evidence": "short and the rest"},
-    ])
-
-    assert "short and the rest" in block
-    assert '{"file": "a.py"}' in block
-
-
-def test_verifier_evidence_keeps_newest_calls_within_budget(monkeypatch):
-    monkeypatch.setattr(config, "AGENT_EVIDENCE_MAX_CHARS", 120)
-    calls = [
-        {"name": "grep", "arguments": {}, "result": "old " * 20},
-        {"name": "read_file", "arguments": {}, "result": "new " * 20},
+def test_verifier_reads_the_conversation_up_to_the_last_tool_result():
+    messages = [
+        {"role": "user", "content": "task"},
+        {"role": "tool", "content": "evidence"},
+        {"role": "assistant", "content": "the answer under review"},
     ]
 
-    block = _verifier_evidence_block(calls)
-
-    assert "new new" in block
-    assert "old old" not in block
-    assert block.startswith("[1 earlier tool result(s) omitted]")
-
-
-def test_verifier_evidence_truncates_a_single_oversized_result(monkeypatch):
-    monkeypatch.setattr(config, "AGENT_EVIDENCE_MAX_CHARS", 50)
-
-    block = _verifier_evidence_block([{"name": "read_file", "arguments": {}, "result": "y" * 500}])
-
-    assert block.endswith("[truncated]")
-    assert len(block) < 100
-
-
-def test_verifier_evidence_reports_no_calls():
-    assert _verifier_evidence_block([]) == "(no tool calls were made)"
+    assert _through_last_tool_result(messages) == messages[:2]
+    assert _through_last_tool_result(messages[:1]) == []
 
 
 @pytest.mark.asyncio
@@ -1153,10 +1128,9 @@ async def test_verify_answer_retries_with_less_evidence_after_overflow():
             return {"error": "400 — request (6000 tokens) exceeds the available context size (4096 tokens)"}
         return {"passed": True, "rationale": "ok", "unsupported_claims": [], "evidence_gap": False}
 
-    calls = [{"name": "read_file", "arguments": {"file": f"f{n}.py"}, "result": "r", "evidence": "z" * 2500}
-             for n in range(5)]
+    messages = [{"role": "tool", "content": "z" * 2500} for _ in range(5)]
     with patch("app.agent_runner.inference.verify_agent_answer", side_effect=verifier):
-        result = await _verify_answer("task", "answer", calls, {})
+        result = await _verify_answer("task", "answer", messages, [], {})
 
     assert result["passed"] is True
     assert len(prompts) == 2 and len(prompts[1]) < len(prompts[0])
@@ -1203,7 +1177,7 @@ async def test_verifier_prompt_treats_goal_premises_as_given():
         return {"passed": True, "rationale": "", "unsupported_claims": [], "evidence_gap": False}
 
     with patch("app.agent_runner.inference.verify_agent_answer", side_effect=capture):
-        await _verify_answer("task", "answer", [], {})
+        await _verify_answer("task", "answer", [], [], {})
 
     assert "Treat facts stated in the GOAL as given" in captured[0]
     assert "names a different setting, function, or file" in captured[0]
@@ -1268,3 +1242,54 @@ async def test_second_repeat_of_a_failed_call_answers_from_evidence():
     assert result.final_answer == "RUN_TIMEOUT defaults to 900."
     assert result.iterations == 4
     assert mock_select.await_count == 4
+
+
+@pytest.mark.asyncio
+async def test_selection_timeout_is_not_retried_with_a_longer_call():
+    """A second, longer call after a timeout only adds load to a slow model."""
+    tool_defs = [{"type": "function", "function": {"name": "read_file", "parameters": {"type": "object"}}}]
+    selected = {"function": {"name": "read_file", "arguments": {"file": "owner/repo/a.py"}}}
+    timed_out = {"error": "structured tool selection timed out after 45s", "timed_out": True}
+
+    with patch("app.agent_runner.tool_registry.get_tool_definitions", return_value=tool_defs), \
+         patch("app.agent_runner.inference.select_tool_call", new_callable=AsyncMock,
+               side_effect=[selected, timed_out]), \
+         patch("app.agent_runner.inference.chat_with_tools", new_callable=AsyncMock) as mock_chat, \
+         patch("app.agent_runner.inference.answer_from_evidence", new_callable=AsyncMock,
+               return_value={"final_answer": "a.py defines X."}), \
+         patch("app.agent_runner.tool_registry.execute_tool", new_callable=AsyncMock,
+               return_value=ToolResult(ok=True, data="X = 1")), \
+         patch("app.agent_runner._verify_answer", new_callable=AsyncMock, return_value={"passed": True}):
+        result = await run_agent("What does a.py define?", tools=["read_file"], max_iterations=5)
+
+    mock_chat.assert_not_awaited()
+    assert result.final_answer == "a.py defines X."
+
+
+@pytest.mark.asyncio
+async def test_select_answer_and_verify_prompts_share_the_evidence_prefix():
+    """The three steps must differ only after the evidence, or Ollama re-reads it."""
+    requests = []
+
+    async def model(request):
+        requests.append(request)
+        prompt = request.messages[1]["content"]
+        if "FINAL ANSWER" in prompt:
+            return {"content": '{"passed":true,"rationale":"","unsupported_claims":[],"evidence_gap":false}'}
+        if request.response_schema is None:
+            return {"content": "a.py sets X to 1."}
+        if '"role":"tool"' in prompt:
+            return {"content": '{"action":"finish"}'}
+        return {"content": '{"action":"call_tool","name":"read_file","arguments":{"file":"owner/repo/a.py"}}'}
+
+    with patch("app.agent_runner.inference.generation_provider.chat", side_effect=model), \
+         patch("app.agent_runner.tool_registry.execute_tool", new_callable=AsyncMock,
+               return_value=ToolResult(ok=True, data="X = 1 " * 200)):
+        result = await run_agent("What is X?", tools=["read_file", "grep"], max_iterations=5)
+
+    assert result.verification["passed"] is True
+    _, finish, answer, verify = requests
+    assert finish.messages[0] == answer.messages[0] == verify.messages[0]
+    prompts = [r.messages[1]["content"] for r in (finish, answer, verify)]
+    shared = os.path.commonprefix(prompts)
+    assert shared.count("X = 1 ") == 200

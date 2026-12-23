@@ -16,17 +16,15 @@ from unittest.mock import AsyncMock, MagicMock, patch
 from fastapi import HTTPException
 from pathlib import Path
 
-from app import tool_registry
 from app.tool_registry import (
     ALL_TOOLS,
+    DEFAULT_AGENT_TOOLS,
     ToolResult,
     execute_tool,
     get_tool_definitions,
     get_tool_metadata,
     _find_candidates,
     SCOPE_REPO_READ,
-    SCOPE_MEMORY_READ,
-    SCOPE_ENGINE_READ,
 )
 from app.agent_runner import _serialize_tool_result
 
@@ -390,25 +388,29 @@ async def test_grep_rejected_path():
 # ── health_check executor ──────────────────────────────────────────────────────
 
 @pytest.mark.asyncio
-async def test_health_check_ok():
-    mock_response = MagicMock()
-    mock_response.status_code = 200
+async def test_health_check_ok(tmp_path, monkeypatch):
+    from app import config
+    from app.inference import inference
 
-    with patch("app.tool_registry._httpx", create=True), \
-         patch("httpx.get", return_value=mock_response):
+    monkeypatch.setattr(config, "REPO_ROOT", tmp_path)
+    with patch("app.tool_registry.inference.list_models", new_callable=AsyncMock,
+               return_value=[inference.settings.fast_model]):
         result = await execute_tool("health_check", {})
     assert result.ok is True
-    assert "ok" in result.data or "HTTP 200" in result.data or "health" in result.data
+    assert "health: ok" in result.data
 
 
 @pytest.mark.asyncio
-async def test_health_check_connection_error():
-    import httpx
-    with patch("httpx.get", side_effect=httpx.ConnectError("refused")):
+async def test_health_check_reports_a_missing_model():
+    with patch("app.tool_registry.inference.list_models", new_callable=AsyncMock, return_value=[]):
         result = await execute_tool("health_check", {})
     assert result.ok is False
     assert result.error_type == "engine_down"
-    assert "health_check failed" in result.data
+    assert "is not available" in result.data
+
+
+def test_default_agent_tools_are_the_evidence_gathering_ones():
+    assert set(ALL_TOOLS) - set(DEFAULT_AGENT_TOOLS) == {"health_check", "update_plan"}
 
 
 # ── search_memory executor ─────────────────────────────────────────────────────
@@ -450,7 +452,7 @@ async def test_search_memory_no_results():
                return_value=True), \
          patch("app.tool_registry.inference.embed", new_callable=AsyncMock,
                return_value=[0.1] * 768), \
-         patch("app.tool_registry.supabase_vector.search", new_callable=AsyncMock,
+         patch("app.tool_registry.supabase_vector.search_memory", new_callable=AsyncMock,
                return_value=[]):
         result = await execute_tool("search_memory", {"query": "something never seen before"})
     assert result.ok is True
@@ -467,7 +469,7 @@ async def test_search_memory_returns_formatted_results():
                return_value=True), \
          patch("app.tool_registry.inference.embed", new_callable=AsyncMock,
                return_value=[0.1] * 768), \
-         patch("app.tool_registry.supabase_vector.search", new_callable=AsyncMock,
+         patch("app.tool_registry.supabase_vector.search_memory", new_callable=AsyncMock,
                return_value=fake_results):
         result = await execute_tool("search_memory", {"query": "route handlers"})
 
@@ -490,7 +492,7 @@ async def test_search_memory_limit_capped_at_10():
                return_value=True), \
          patch("app.tool_registry.inference.embed", new_callable=AsyncMock,
                return_value=[0.1] * 768), \
-         patch("app.tool_registry.supabase_vector.search", side_effect=fake_search):
+         patch("app.tool_registry.supabase_vector.search_memory", side_effect=fake_search):
         await execute_tool("search_memory", {"query": "test", "limit": 99})
 
     assert captured["limit"] == 10

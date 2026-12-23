@@ -2,14 +2,14 @@
 
 import httpx
 
+from ... import config as app_config
 from ...logger import log
 from ._http import raise_with_detail as _raise_with_detail
 from ..models import (
     ChatRequest,
+    EmbeddingBatchRequest,
     EmbeddingRequest,
     GenerationRequest,
-    ModelCapabilities,
-    ProviderCapabilities,
 )
 
 
@@ -80,11 +80,30 @@ class OllamaProvider:
     async def embed(self, request: EmbeddingRequest) -> list[float] | None:
         response = await self.get_client().post(
             "/api/embeddings",
-            json={"model": request.model, "prompt": request.text},
+            json={
+                "model": request.model,
+                "prompt": request.text,
+                "keep_alive": app_config.OLLAMA_EMBED_KEEP_ALIVE,
+            },
             timeout=request.timeout,
         )
         _raise_with_detail(response)
         return response.json().get("embedding")
+
+    async def embed_batch(self, request: EmbeddingBatchRequest) -> list[list[float]]:
+        # /api/embed returns unit-length vectors, /api/embeddings does not. The
+        # vector table is searched by cosine distance, which ignores length.
+        response = await self.get_client().post(
+            "/api/embed",
+            json={
+                "model": request.model,
+                "input": request.texts,
+                "keep_alive": app_config.OLLAMA_EMBED_KEEP_ALIVE,
+            },
+            timeout=request.timeout,
+        )
+        _raise_with_detail(response)
+        return response.json().get("embeddings") or []
 
     async def list_models(self) -> list[str]:
         try:
@@ -94,9 +113,6 @@ class OllamaProvider:
         except Exception as exc:
             log.debug("ollama list_models failed: %s", exc)
         return []
-
-    async def health(self) -> bool:
-        return bool(await self.list_models())
 
     async def loaded_models(self) -> list[str]:
         try:
@@ -128,19 +144,3 @@ class OllamaProvider:
         except Exception as exc:
             log.debug("ollama loaded_context failed: %s", exc)
         return None
-
-    async def capabilities(self) -> ProviderCapabilities:
-        models = await self.list_models()
-        return ProviderCapabilities(
-            provider=self.name,
-            models=[
-                ModelCapabilities(
-                    name=model,
-                    embeddings=True,
-                    tools=True,
-                    json=True,
-                    streaming=True,
-                )
-                for model in models
-            ],
-        )

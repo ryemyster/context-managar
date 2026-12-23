@@ -20,6 +20,7 @@ Arcade.dev pattern compliance:
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 from dataclasses import dataclass, field
@@ -269,7 +270,7 @@ _HEALTH_SCHEMA = {
         "name": "health_check",
         "description": (
             "Verify the context engine is healthy and models are available. "
-            "Call this at session start before a long task to confirm the engine is operational."
+            "Only useful when the task is about the engine's own status."
         ),
         "parameters": {
             "type": "object",
@@ -286,7 +287,7 @@ _SEARCH_MEMORY_SCHEMA = {
         "description": (
             "Search indexed artifacts and prior agent run results from memory. "
             "Call this FIRST when starting a task that may have been investigated before — "
-            "before calling update_plan, scan_directory or find_in_code. "
+            "before calling scan_directory or find_in_code. "
             "Returns matching chunks with similarity scores from prior runs, summaries, and indexed code. "
             "If results are found, use them as a starting point instead of re-scanning from scratch."
         ),
@@ -363,14 +364,13 @@ async def _exec_scan_directory(arguments: dict) -> ToolResult:
     except Exception as e:
         return ToolResult(ok=False, data=str(e), error_type="engine_down", retryable=True)
     if not base.exists():
-        candidates = _find_candidates(base, is_file=False)
+        candidates = await asyncio.to_thread(_find_candidates, base, is_file=False)
         hint = (f"'{path}' does not exist. Did you mean one of: {candidates[:5]}?"
                 if candidates else f"'{path}' does not exist.")
         return ToolResult(ok=False, data=f"path not found: '{path}'",
                           error_type="needs_confirmation", retryable=True,
                           recovery_hint=hint, candidates=candidates)
-    files = walk_repo(base)
-    paths = [rel_path(f) for f in files]
+    paths = await asyncio.to_thread(lambda: [rel_path(f) for f in walk_repo(base)])
     listing = {"path": path, "files": paths, "count": len(paths)}
     if base.is_file():
         listing["note"] = "path is a file, not a directory; call read_file to read it"
@@ -384,7 +384,7 @@ async def _exec_find_in_code(arguments: dict) -> ToolResult:
     if not query:
         return ToolResult(ok=False, data="'query' is required", error_type="invalid_input")
     try:
-        matches = find_in_repo(query, base_path=path)
+        matches = await asyncio.to_thread(find_in_repo, query, base_path=path)
     except HTTPException as e:
         return ToolResult(ok=False, data=f"path rejected — {e.detail}",
                           error_type="path_rejected",
@@ -421,7 +421,7 @@ async def _exec_read_file(arguments: dict) -> ToolResult:
     except Exception as e:
         return ToolResult(ok=False, data=str(e), error_type="engine_down", retryable=True)
     if not resolved.exists():
-        candidates = _find_candidates(resolved, is_file=True)
+        candidates = await asyncio.to_thread(_find_candidates, resolved, is_file=True)
         hint = (f"'{file}' not found. Did you mean one of: {candidates[:5]}?"
                 if candidates else f"'{file}' not found.")
         return ToolResult(ok=False, data=f"file not found: '{file}'",
@@ -450,6 +450,18 @@ async def _exec_read_file(arguments: dict) -> ToolResult:
     return ToolResult(ok=True, data=_numbered_lines(lines, start, end))
 
 
+def _grep_files(base: Path, pattern: str) -> list[str]:
+    results: list[str] = []
+    for f in walk_repo(base):
+        content = _read_file(f)
+        if not content:
+            continue
+        results.extend(f"{rel_path(f)}: {hit}" for hit in grep_pattern(content, pattern))
+        if len(results) >= config.MAX_SNIPPETS_PER_QUERY:
+            break
+    return results
+
+
 async def _exec_grep(arguments: dict) -> ToolResult:
     pattern = arguments.get("pattern", "")
     path = arguments.get("path", ".")
@@ -463,34 +475,30 @@ async def _exec_grep(arguments: dict) -> ToolResult:
                           recovery_hint=f"Expected 'owner/repo/subdir', got '{path}'")
     except Exception as e:
         return ToolResult(ok=False, data=str(e), error_type="engine_down", retryable=True)
-    files = walk_repo(base)
-    results: list[str] = []
-    for f in files:
-        content = _read_file(f)
-        if not content:
-            continue
-        hits = grep_pattern(content, pattern)
-        for hit in hits:
-            results.append(f"{rel_path(f)}: {hit}")
-        if len(results) >= config.MAX_SNIPPETS_PER_QUERY:
-            break
+    results = await asyncio.to_thread(_grep_files, base, pattern)
     if not results:
         return ToolResult(ok=True, data=f"[no matches for pattern '{pattern}' in '{path}']")
     return ToolResult(ok=True, data=_truncate("\n".join(results)))
 
 
 async def _exec_health_check(arguments: dict) -> ToolResult:
+    # Runs inside the REST process, so check the dependencies directly: an HTTP
+    # call back to this server would wait on the event loop it is blocking.
     try:
-        import httpx as _httpx
-        r = _httpx.get("http://localhost:8088/healthcheck", timeout=3.0)
-        status = "ok" if r.status_code == 200 else "degraded"
-        return ToolResult(ok=r.status_code == 200,
-                          data=f"health: {status} (HTTP {r.status_code})",
-                          error_type=None if r.status_code == 200 else "engine_down",
-                          retryable=r.status_code != 200)
+        models = await inference.list_models()
     except Exception as e:
         return ToolResult(ok=False, data=f"health_check failed: {e}",
                           error_type="engine_down", retryable=True)
+    model = inference.settings.fast_model
+    problems = []
+    if not any(model in name for name in models):
+        problems.append(f"model '{model}' is not available")
+    if not config.REPO_ROOT.is_dir():
+        problems.append(f"repository root {config.REPO_ROOT} is missing")
+    if problems:
+        return ToolResult(ok=False, data=f"health: degraded ({'; '.join(problems)})",
+                          error_type="engine_down", retryable=True)
+    return ToolResult(ok=True, data=f"health: ok (model {model})")
 
 
 async def _exec_search_memory(arguments: dict) -> ToolResult:
@@ -502,7 +510,7 @@ async def _exec_search_memory(arguments: dict) -> ToolResult:
         if not await supabase_vector.is_available():
             return ToolResult(ok=True, data="[no memory found for this query]")
         embedding = await inference.embed(query)
-        results = await supabase_vector.search(embedding, limit=limit, threshold=0.3)
+        results = await supabase_vector.search_memory(embedding, limit=limit, threshold=0.3)
     except Exception as exc:
         return ToolResult(ok=False, data=f"search_memory failed — {exc}",
                           error_type="engine_down", retryable=True)
@@ -543,6 +551,12 @@ _REGISTRY: dict[str, tuple[dict, Callable, ToolMeta]] = {
 }
 
 ALL_TOOLS: list[str] = list(_REGISTRY.keys())
+
+# Enabled when a run names no tools. Every enabled tool's schema is in every agent
+# prompt, so the two that gather no evidence are available only by name.
+DEFAULT_AGENT_TOOLS: list[str] = [
+    name for name in ALL_TOOLS if name not in {"health_check", "update_plan"}
+]
 
 
 def scopes_allow_tool(name: str, allowed_scopes: list[str] | None = None) -> bool:

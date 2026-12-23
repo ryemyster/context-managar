@@ -8,7 +8,7 @@ from . import config
 # Per-request ID injected by middleware; empty string when no active request
 request_id_var: ContextVar[str] = ContextVar("request_id", default="")
 
-# TRACE sits below DEBUG (10) — use for raw content, per-token or per-file detail
+# TRACE sits below DEBUG (10); /log-level accepts it
 TRACE = 5
 logging.addLevelName(TRACE, "TRACE")
 logging.TRACE = TRACE  # type: ignore[attr-defined]
@@ -20,18 +20,6 @@ _STANDARD_LOG_KEYS = frozenset({
     "created", "msecs", "relativeCreated", "thread", "threadName",
     "processName", "process", "message", "taskName",
 })
-
-
-class _Logger(logging.Logger):
-    """Extends stdlib Logger with a trace() convenience method."""
-
-    def trace(self, msg: object, *args: object, **kwargs: object) -> None:
-        if self.isEnabledFor(TRACE):
-            self._log(TRACE, msg, args, **kwargs)
-
-
-# Must be called before getLogger() creates the instance
-logging.setLoggerClass(_Logger)
 
 
 class _JsonFormatter(logging.Formatter):
@@ -65,8 +53,8 @@ class _JsonFormatter(logging.Formatter):
         return json.dumps(entry)
 
 
-def _setup() -> _Logger:
-    logger: _Logger = logging.getLogger("context-engine")  # type: ignore[assignment]
+def _setup() -> logging.Logger:
+    logger: logging.Logger = logging.getLogger("context-engine")
     if logger.handlers:
         return logger
 
@@ -98,4 +86,4 @@ def _setup() -> _Logger:
     return logger
 
 
-log: _Logger = _setup()
+log: logging.Logger = _setup()

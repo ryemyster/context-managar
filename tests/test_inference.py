@@ -1,5 +1,6 @@
 """Focused tests for inference providers and role routing."""
 
+import asyncio
 from unittest.mock import AsyncMock, patch
 
 import httpx
@@ -456,7 +457,6 @@ async def test_answer_from_evidence_names_each_tool_call_and_keeps_all_evidence(
     prompt = service.chat.await_args.args[0][1]["content"]
     assert 'called read_file {\\"file\\": \\"owner/repo/f0.py\\"}' in prompt
     assert "body of f0" in prompt and "body of f5" in prompt
-    assert "SYSTEM PROMPT" not in prompt
     assert prompt.count("TASK-XYZ") == 1
 
 
@@ -731,3 +731,66 @@ def test_json_endpoint_schemas_bound_every_list():
 
     for schema in (_CONTEXT_SCHEMA, _REVIEW_SCHEMA, _SUMMARY_SCHEMA, _SCAN_SCHEMA):
         assert all("maxItems" in array for array in arrays(schema))
+
+
+@pytest.mark.asyncio
+async def test_generation_calls_queue_and_their_timeout_excludes_the_wait():
+    service = InferenceService(settings())
+    running = peak = 0
+
+    async def slow(request):
+        nonlocal running, peak
+        running += 1
+        peak = max(peak, running)
+        await asyncio.sleep(0.01)
+        running -= 1
+        return {"content": "ok"} if isinstance(request, ChatRequest) else "ok"
+
+    service.generation_provider.chat = slow
+    service.generation_provider.generate = slow
+    recorded = []
+    with patch("app.inference.service.metrics.record_inference",
+               side_effect=lambda **sample: recorded.append(sample["duration_ms"])):
+        await asyncio.gather(*(service.chat([]) for _ in range(5)), service.generate("p"))
+
+    assert peak == 1
+    assert max(recorded) < 40  # each call's own time, not the ~60 ms queue
+
+
+@pytest.mark.asyncio
+async def test_a_failed_generation_call_releases_its_slot():
+    service = InferenceService(settings())
+    service.generation_provider.chat = AsyncMock(side_effect=[httpx.ReadTimeout("slow"), {"content": "ok"}])
+
+    assert "timeout" in (await service.chat([]))["error"]
+    assert await asyncio.wait_for(service.chat([]), 1) == {"content": "ok"}
+
+
+@pytest.mark.asyncio
+async def test_embed_batch_keeps_order_and_rejects_a_short_reply():
+    service = InferenceService(settings())
+    client = AsyncMock()
+    client.post.return_value = httpx.Response(
+        200, json={"embeddings": [[1.0], [2.0]]}, request=httpx.Request("POST", "http://x")
+    )
+    with patch.object(service.embedding_provider, "get_client", return_value=client):
+        assert await service.embed_batch(["a", "b"]) == [[1.0], [2.0]]
+        assert client.post.await_args.args[0] == "/api/embed"
+        assert client.post.await_args.kwargs["json"]["input"] == ["a", "b"]
+        assert await service.embed_batch(["a", "b", "c"]) is None
+
+
+def test_trimmed_history_keeps_the_same_start_for_several_steps():
+    from app.inference.service import _newest_within
+
+    items = [{"role": "tool", "content": f"{n:02d}" + "x" * 966} for n in range(40)]
+    starts = []
+    for steps in range(1, 41):
+        kept = _newest_within(items[:steps], 10_000)
+        assert sum(len(item["content"]) + 32 for item in kept) <= 10_000
+        assert kept[-1] is items[steps - 1]
+        assert len(kept) >= min(steps, 6)
+        starts.append(kept[0]["content"][:2])
+
+    moves = sum(a != b for a, b in zip(starts, starts[1:]))
+    assert moves <= 8  # it was one per step: 30

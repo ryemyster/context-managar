@@ -696,7 +696,7 @@ code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 1
     lineChart($("chart-vector-rows"), vr.map((p) => ({ t: p.t })), [{ name: "Rows", colorVar: "--series-1", values: vr.map((p) => p.rows) }],
       { fmt: compact, fmtAxis: compact, bucket: 3600, label: "Vector table row count", empty: "Waiting for full health probes.", area: true });
     const entries = [...s.sync.indexing, ...s.sync.embedding];
-    const label = (k) => ({ supabase_upsert_chunk: "Upsert chunk", supabase_already_indexed: "Dedupe check", supabase_search: "Vector search" }[k] || k.replace(/^embed:/, "Embed · "));
+    const label = (k) => ({ supabase_upsert_chunk: "Upsert chunk", supabase_already_indexed: "Dedupe check", supabase_upsert_batch: "Upsert batch", supabase_path_hashes: "Stored-chunk lookup", supabase_delete_stale: "Prune stale", supabase_search: "Vector search" }[k] || k.replace(/^embed:/, "Embed · ").replace(/^embed_batch:/, "Embed batch · "));
     replace($("sync-table"), entries.length
       ? el("table", {}, [el("thead", {}, el("tr", {}, ["Operation", "Calls", "p50", "p95", "Failures"].map((h, i) => el("th", { class: i ? "num" : "", text: h })))),
         el("tbody", {}, entries.map((e) => el("tr", {}, [el("td", { text: label(e.key) }), el("td", { class: "num", text: compact(e.count) }), el("td", { class: "num", text: ms(e.p50_ms) }), el("td", { class: "num", text: ms(e.p95_ms) }), el("td", { class: "num", text: pct(e.error_rate) })])))])

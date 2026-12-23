@@ -35,7 +35,7 @@ SERVER_VERSION = "2.0.0"
 
 REQUEST_TIMEOUT = float(os.getenv("CONTEXT_ENGINE_MCP_REQUEST_TIMEOUT", "120"))
 RUN_TIMEOUT = float(os.getenv("CONTEXT_ENGINE_MCP_RUN_TIMEOUT", "900"))
-POLL_INTERVAL = float(os.getenv("CONTEXT_ENGINE_MCP_POLL_INTERVAL", "1"))
+POLL_INTERVAL = float(os.getenv("CONTEXT_ENGINE_MCP_POLL_INTERVAL", "3"))
 MCP_INLINE_LIMIT = int(os.getenv("MCP_INLINE_LIMIT", "1000"))
 MCP_RESPONSE_MODES = ["auto", "summary", "inline", "context_safe"]
 DISCOVERY_DETAIL_SCHEMA = {
@@ -122,7 +122,7 @@ TOOLS = [
             "PRIMARY DELEGATION TOOL. Delegate a repository investigation to the "
             "Context Engine junior engineer. Prefer this for codebase questions "
             "instead of manually chaining scan, search, summarize, or dependency "
-            "tools. The existing agent creates and updates a plan, searches memory, "
+            "tools. The existing agent searches memory, "
             "scans and reads repository files, verifies its answer, runs repair "
             "passes when needed, and returns an evidence trail. This adapter starts "
             "POST /agents/run and polls until completion."
@@ -151,9 +151,10 @@ TOOLS = [
                 "items": {"type": "string"},
                 "default": [],
                 "description": (
-                    "Optional internal-agent tool allowlist. Empty enables all. Valid "
+                    "Optional internal-agent tool allowlist. Empty enables the "
+                    "evidence-gathering tools (all but the last two). Valid "
                     "names: scan_directory, find_in_code, read_file, grep, "
-                    "health_check, search_memory, update_plan. These are internal "
+                    "search_memory, health_check, update_plan. These are internal "
                     "ReAct-loop tools, not MCP tool names — do not pass names like "
                     "investigate_codebase, summarize_file, or vector_search here. "
                     "Unrecognized entries are dropped with a warning rather than "

@@ -1,9 +1,11 @@
 """Provider-neutral inference service and task-role routing."""
 
+import asyncio
 import copy
 import json
 import re
 import time
+from contextlib import asynccontextmanager
 
 import httpx
 
@@ -12,7 +14,7 @@ from ..logger import log
 from ..metrics import metrics
 from .config import InferenceConfig, load_inference_config
 from .factory import create_provider
-from .models import ChatRequest, EmbeddingRequest, GenerationRequest
+from .models import ChatRequest, EmbeddingBatchRequest, EmbeddingRequest, GenerationRequest
 from .provider import InferenceProvider
 
 # Prompt budgeting for agent calls. Measured prompts ran 4.6-5.0 characters per
@@ -20,8 +22,20 @@ from .provider import InferenceProvider
 _CHARS_PER_TOKEN = 3.5
 _TEMPLATE_TOKENS = 256      # chat template, role markers, response priming
 _MIN_PROMPT_CHARS = 1500
+_TRIM_TO = 0.6              # share of the history budget kept after an overflow
 _CONTEXT_OVERFLOW = re.compile(
     r"request \((\d+) tokens\) exceeds the available context size \((\d+) tokens\)"
+)
+
+
+# Every agent step (select, answer, verify) sends this system message and the
+# same tools + conversation text, and puts its own instruction last. The steps
+# then share one long prompt prefix that Ollama reuses from cache instead of
+# re-reading the evidence (~7 ms per token on a 16 GB M3).
+_AGENT_SYSTEM = (
+    "You are one step of a read-only repository analysis agent. The user message "
+    "lists the enabled tools, then the conversation and tool evidence so far, and "
+    "ends with the instruction for this step. Follow only that final instruction."
 )
 
 
@@ -64,6 +78,18 @@ class InferenceService:
         # Smallest context an overflow error reported per model; used when the
         # server cannot say what it loaded.
         self._context_limits: dict[str, int] = {}
+        self._generation_slots = asyncio.Semaphore(app_config.INFERENCE_GENERATION_CONCURRENCY)
+
+    @asynccontextmanager
+    async def _generation_slot(self, role: str):
+        """Hold one generation slot. Time spent waiting for it is logged and is
+        not part of the call's timeout or recorded duration."""
+        queued = time.monotonic()
+        async with self._generation_slots:
+            waited = time.monotonic() - queued
+            if waited >= 1:
+                log.info("inference %s waited %.1fs for a generation slot", role, waited)
+            yield
 
     async def generate(
         self,
@@ -104,6 +130,10 @@ class InferenceService:
         return await self._generate(request, "reasoning")
 
     async def _generate(self, request: GenerationRequest, role: str) -> str:
+        async with self._generation_slot(role):
+            return await self._generate_now(request, role)
+
+    async def _generate_now(self, request: GenerationRequest, role: str) -> str:
         log.debug(
             "inference %s provider=%s model=%s prompt_len=%d",
             role,
@@ -161,62 +191,56 @@ class InferenceService:
             return f"[model error: {exc}]"
 
     async def embed(self, text: str) -> list[float] | None:
-        started = time.monotonic()
-        try:
-            result = await self.embedding_provider.embed(
+        return await self._embed(
+            "embed",
+            lambda: self.embedding_provider.embed(
                 EmbeddingRequest(
                     text=text,
                     model=self.settings.embedding_model,
                     timeout=app_config.OLLAMA_EMBED_TIMEOUT,
                 )
-            )
-            duration_ms = (time.monotonic() - started) * 1000
-            metrics.record_inference(
-                operation="embed",
-                provider=self.embedding_provider.name,
-                model=self.settings.embedding_model,
-                duration_ms=duration_ms,
-                outcome="success",
-            )
-            log.debug(
-                "inference embed done provider=%s dur=%.2fs dims=%d",
-                self.embedding_provider.name,
-                duration_ms / 1000,
-                len(result) if result else 0,
-            )
+            ),
+        )
+
+    async def embed_batch(self, texts: list[str]) -> list[list[float]] | None:
+        """One vector per text in order, or None when the batch failed."""
+        vectors = await self._embed(
+            "embed_batch",
+            lambda: self.embedding_provider.embed_batch(
+                EmbeddingBatchRequest(
+                    texts=texts,
+                    model=self.settings.embedding_model,
+                    timeout=app_config.OLLAMA_EMBED_TIMEOUT,
+                )
+            ),
+        )
+        if vectors is not None and len(vectors) != len(texts):
+            log.warning("inference embed_batch returned %d vectors for %d texts", len(vectors), len(texts))
+            return None
+        return vectors
+
+    async def _embed(self, operation: str, call):
+        started = time.monotonic()
+        outcome = "error"
+        try:
+            result = await call()
+            outcome = "success"
             return result
         except httpx.TimeoutException as exc:
-            duration_ms = (time.monotonic() - started) * 1000
-            metrics.record_inference(
-                operation="embed",
-                provider=self.embedding_provider.name,
-                model=self.settings.embedding_model,
-                duration_ms=duration_ms,
-                outcome="timeout",
-            )
-            log.warning(
-                "inference embed timeout provider=%s dur=%.2fs: %s",
-                self.embedding_provider.name,
-                duration_ms / 1000,
-                exc,
-            )
+            outcome = "timeout"
+            log.warning("inference %s timeout: %s", operation, exc)
             return None
         except Exception as exc:
-            duration_ms = (time.monotonic() - started) * 1000
+            log.warning("inference %s failed: %s", operation, exc)
+            return None
+        finally:
             metrics.record_inference(
-                operation="embed",
+                operation=operation,
                 provider=self.embedding_provider.name,
                 model=self.settings.embedding_model,
-                duration_ms=duration_ms,
-                outcome="error",
+                duration_ms=(time.monotonic() - started) * 1000,
+                outcome=outcome,
             )
-            log.warning(
-                "inference embed failed provider=%s dur=%.2fs: %s",
-                self.embedding_provider.name,
-                duration_ms / 1000,
-                exc,
-            )
-            return None
 
     async def chat(
         self,
@@ -227,6 +251,21 @@ class InferenceService:
         response_schema: dict | None = None,
         temperature: float = 0.1,
         max_tokens: int | None = None,
+    ) -> dict:
+        async with self._generation_slot("chat"):
+            return await self._chat_now(
+                messages, tools, model, timeout, response_schema, temperature, max_tokens
+            )
+
+    async def _chat_now(
+        self,
+        messages: list[dict],
+        tools: list[dict] | None,
+        model: str | None,
+        timeout: float | None,
+        response_schema: dict | None,
+        temperature: float,
+        max_tokens: int | None,
     ) -> dict:
         request_timeout = timeout or app_config.OLLAMA_AGENT_CALL_TIMEOUT
         started = time.monotonic()
@@ -362,20 +401,12 @@ class InferenceService:
 
         Returns {"function": {"name", "arguments"}} for a tool call,
         {"finish": True} when the model judges the gathered evidence sufficient,
-        or {"error": ...}. Finishing is offered only after a tool has returned
+        or {"error": ...} (with "timed_out" when the model ran out of time). Finishing is offered only after a tool has returned
         evidence. Selection never writes the answer: the caller synthesizes it
         separately, because free-text answers inside this token-capped object
         were cut off mid-string and left the JSON unparseable.
         """
-        compact_tools = [
-            {
-                "name": tool["function"]["name"],
-                "description": tool["function"].get("description", ""),
-                "parameters": tool["function"].get("parameters", {}),
-            }
-            for tool in tools
-            if tool.get("function", {}).get("name")
-        ]
+        compact_tools = _compact_tools(tools)
         names = [tool["name"] for tool in compact_tools]
         if not names:
             return {"error": "no enabled tools"}
@@ -390,38 +421,14 @@ class InferenceService:
             rule = "No tool has returned evidence yet, so call the tool that will gather it."
             if "read_file" in names:
                 rule += " When the task names a specific file path, call read_file on that path."
-        tools_json = json.dumps(compact_tools, separators=(',', ':'))
         instruction = (
             f"Choose the next action. {rule} "
-            "Never repeat an identical successful tool call."
+            "Never repeat an identical successful tool call. "
+            "Return only the JSON object required by the response schema."
         )
 
         def build(budget: int) -> list[dict]:
-            conversation = _fit_conversation(
-                messages,
-                min(budget, app_config.AGENT_EVIDENCE_MAX_CHARS),
-            )
-            # Fixed text first, then the history (which only grows at its end),
-            # then the step-specific rule: consecutive selections share a long
-            # prompt prefix that Ollama reuses from cache instead of re-reading
-            # (~10 ms per token on a 16 GB Mac).
-            return [
-                {
-                    "role": "system",
-                    "content": (
-                        "Choose the next repository-agent action. Return only "
-                        "the JSON object required by the response schema."
-                    ),
-                },
-                {
-                    "role": "user",
-                    "content": (
-                        f"Enabled tools:\n{tools_json}\n\n"
-                        f"Conversation and evidence:\n{json.dumps(conversation, separators=(',', ':'))}\n\n"
-                        f"{instruction}"
-                    ),
-                },
-            ]
+            return _agent_step(agent_prefix(messages, tools, budget), instruction)
 
         schema = _selection_schema(compact_tools, allow_finish=has_evidence)
         request_timeout = timeout or app_config.OLLAMA_AGENT_SELECT_TIMEOUT
@@ -429,7 +436,7 @@ class InferenceService:
             build,
             model=model or self.settings.selection_model,
             max_tokens=200,
-            reserved_chars=len(tools_json) + len(instruction) + 300,
+            reserved_chars=agent_overhead_chars(tools) + len(instruction),
             timeout=request_timeout,
             response_schema=schema,
             temperature=0,
@@ -441,7 +448,8 @@ class InferenceService:
                     "error": (
                         "structured tool selection timed out after "
                         f"{request_timeout:.0f}s"
-                    )
+                    ),
+                    "timed_out": True,
                 }
             return {"error": error}
         tool_calls = message.get("tool_calls") or []
@@ -512,16 +520,7 @@ class InferenceService:
             "additionalProperties": False,
         }
         message = await self.chat(
-            [
-                {
-                    "role": "system",
-                    "content": (
-                        "Evaluate whether the answer is supported by the "
-                        "provided tool evidence. Return only the required JSON."
-                    ),
-                },
-                {"role": "user", "content": prompt},
-            ],
+            _agent_step(prompt, ""),
             model=model or self.settings.verification_model,
             timeout=timeout or app_config.OLLAMA_AGENT_VERIFY_TIMEOUT,
             response_schema=schema,
@@ -552,59 +551,31 @@ class InferenceService:
     async def answer_from_evidence(
         self,
         messages: list[dict],
+        tools: list[dict] | None = None,
         model: str | None = None,
         timeout: float | None = None,
     ) -> dict:
-        task_index = next(
-            (
-                index
-                for index, message in enumerate(messages)
-                if message.get("role") == "user" and message.get("content")
-            ),
-            None,
+        """Write the answer from the evidence gathered so far.
+
+        Pass the run's tools so the prompt prefix matches the selection step.
+        """
+        instruction = (
+            "Now answer the task: the first user message in the conversation above. "
+            "Use only the accumulated tool evidence. Be concise. Cite "
+            "repository-relative paths, and cite line numbers exactly as the "
+            "evidence shows them. State the answer directly without describing your "
+            "process. Do not call tools and do not return JSON. "
+            "Answer exactly the task. Do not broaden the answer."
         )
-        original_task = (
-            str(messages[task_index]["content"]).strip() if task_index is not None else ""
-        )
-        history = _render_conversation([
-            message
-            for index, message in enumerate(messages)
-            if index != task_index and message.get("role") != "system"
-        ])
-        original_task = original_task[:4000]
 
         def build(budget: int) -> list[dict]:
-            conversation = _newest_within(
-                history,
-                min(app_config.AGENT_EVIDENCE_MAX_CHARS, budget),
-            )
-            return [
-                {
-                    "role": "system",
-                    "content": (
-                        "Answer the repository task using only the accumulated "
-                        "tool evidence. Be concise. Cite repository-relative paths, "
-                        "and cite line numbers exactly as the evidence shows them. "
-                        "State the answer directly without describing your process. "
-                        "Do not call tools."
-                    ),
-                },
-                {
-                    "role": "user",
-                    "content": (
-                        f"Task:\n{original_task}\n\n"
-                        "Recent conversation and tool evidence:\n"
-                        f"{json.dumps(conversation, separators=(',', ':'))}\n\n"
-                        "Answer exactly the task. Do not broaden the answer."
-                    ),
-                },
-            ]
+            return _agent_step(agent_prefix(messages, tools or [], budget), instruction)
 
         message = await self._chat_fitting(
             build,
             model=model or self.settings.fast_model,
             max_tokens=app_config.OLLAMA_AGENT_NUM_PREDICT,
-            reserved_chars=len(original_task) + 700,
+            reserved_chars=agent_overhead_chars(tools or []) + len(instruction),
             timeout=timeout or app_config.OLLAMA_AGENT_CALL_TIMEOUT,
             temperature=0,
         )
@@ -630,23 +601,49 @@ class InferenceService:
     async def loaded_embedding_models(self) -> list[str]:
         return await self.embedding_provider.loaded_models()
 
-    async def health(self) -> dict:
-        return {
-            "generation": await self.generation_provider.health(),
-            "embedding": await self.embedding_provider.health(),
-        }
-
-    async def capabilities(self) -> dict:
-        generation = await self.generation_provider.capabilities()
-        embedding = await self.embedding_provider.capabilities()
-        return {
-            "generation": generation,
-            "embedding": embedding,
-        }
-
     @staticmethod
     def parse_json_response(text: str) -> dict:
         return parse_json_response(text)
+
+
+def _compact_tools(tools: list[dict]) -> list[dict]:
+    return [
+        {
+            "name": tool["function"]["name"],
+            "description": tool["function"].get("description", ""),
+            "parameters": tool["function"].get("parameters", {}),
+        }
+        for tool in tools
+        if tool.get("function", {}).get("name")
+    ]
+
+
+def agent_overhead_chars(tools: list[dict]) -> int:
+    """Characters every agent step spends before any conversation text."""
+    return len(json.dumps(_compact_tools(tools), separators=(",", ":"))) + len(_AGENT_SYSTEM) + 100
+
+
+def agent_prefix(messages: list[dict], tools: list[dict], budget: int) -> str:
+    """The prompt text shared by every agent step: tools, then the conversation.
+
+    Must stay byte-identical across steps for the same messages and tools, and
+    the conversation may only grow at its end, or Ollama re-reads all of it.
+    """
+    conversation = _fit_conversation(
+        messages,
+        min(budget, app_config.AGENT_EVIDENCE_MAX_CHARS),
+    )
+    return (
+        f"Enabled tools:\n{json.dumps(_compact_tools(tools), separators=(',', ':'))}\n\n"
+        f"Conversation and evidence:\n{json.dumps(conversation, separators=(',', ':'))}\n\n"
+    )
+
+
+def _agent_step(prefix: str, instruction: str) -> list[dict]:
+    return [
+        {"role": "system", "content": _AGENT_SYSTEM},
+        {"role": "user", "content": prefix + instruction},
+    ]
 
 
 def _render_conversation(messages: list[dict]) -> list[dict]:
@@ -678,19 +675,25 @@ def _render_conversation(messages: list[dict]) -> list[dict]:
 def _newest_within(items: list[dict], budget: int) -> list[dict]:
     """Keep the most recent messages whose content fits the character budget.
 
+    When the history overflows, the oldest messages are dropped until it fills
+    _TRIM_TO of the budget, not just enough to fit. The kept part then starts at
+    the same message for the next several steps, so Ollama can reuse its cached
+    prompt; dropping one message per step made it re-read everything every time.
     The newest message is always kept, cut to the budget if it alone is larger.
     """
-    kept: list[dict] = []
-    used = 0
-    for item in reversed(items):
-        size = len(item["content"]) + 32
-        if used + size > budget:
-            if not kept:
-                kept.append({**item, "content": item["content"][: max(0, budget - 32)]})
-            break
-        kept.append(item)
-        used += size
-    kept.reverse()
+    def size(item: dict) -> int:
+        return len(item["content"]) + 32
+
+    start = used = 0
+    for end, item in enumerate(items):
+        used += size(item)
+        if used > budget:
+            while start < end and used > budget * _TRIM_TO:
+                used -= size(items[start])
+                start += 1
+    kept = items[start:]
+    if len(kept) == 1 and size(kept[0]) > budget:
+        return [{**kept[0], "content": kept[0]["content"][: max(0, budget - 32)]}]
     return kept
 
 

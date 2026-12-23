@@ -1,4 +1,4 @@
-"""Provider-neutral inference request and capability models."""
+"""Provider-neutral inference request models."""
 
 from dataclasses import dataclass, field
 from typing import Any
@@ -37,18 +37,7 @@ class EmbeddingRequest:
 
 
 @dataclass(frozen=True)
-class ModelCapabilities:
-    name: str
-    chat: bool = True
-    embeddings: bool = False
-    vision: bool = False
-    tools: bool = False
-    json: bool = False
-    streaming: bool = False
-    context: int | None = None
-
-
-@dataclass(frozen=True)
-class ProviderCapabilities:
-    provider: str
-    models: list[ModelCapabilities] = field(default_factory=list)
+class EmbeddingBatchRequest:
+    texts: list[str]
+    model: str
+    timeout: float = 90.0

@@ -17,7 +17,13 @@ from pathlib import Path
 
 from . import config
 from . import tool_registry
-from .inference import context_overflow, inference, shrunk_budget
+from .inference import (
+    agent_overhead_chars,
+    agent_prefix,
+    context_overflow,
+    inference,
+    shrunk_budget,
+)
 from .logger import log
 
 _BASE_SYSTEM_PROMPT = (
@@ -233,6 +239,7 @@ def _synthesis_timeout(t_start: float, budget: float) -> float:
 
 async def _answer_from_current_evidence(
     messages: list[dict],
+    tool_defs: list[dict],
     model: str | None,
     timeout: float,
 ) -> str:
@@ -241,6 +248,7 @@ async def _answer_from_current_evidence(
         return ""
     synthesized = await inference.answer_from_evidence(
         messages,
+        tools=tool_defs,
         model=model,
         timeout=timeout,
     )
@@ -307,7 +315,7 @@ async def run_agent(
 
     Args:
         task:           What the agent should accomplish.
-        tools:          Tool names to enable (None = all tools).
+        tools:          Tool names to enable (None = tool_registry.DEFAULT_AGENT_TOOLS).
         system_prompt:  Override the default system prompt.
         max_iterations: Max think→act cycles (default: AGENT_MAX_ITERATIONS).
         model:          Ollama model name override (default: OLLAMA_AGENT_MODEL).
@@ -329,12 +337,12 @@ async def run_agent(
             tools = [t for t in tools if t not in unknown_tools] or None
     available_tools = [
         name
-        for name in (tools or tool_registry.ALL_TOOLS)
+        for name in (tools or tool_registry.DEFAULT_AGENT_TOOLS)
         if tool_registry.scopes_allow_tool(name, allowed_scopes)
     ]
     denied_tools = [
         name
-        for name in (tools or tool_registry.ALL_TOOLS)
+        for name in (tools or tool_registry.DEFAULT_AGENT_TOOLS)
         if name not in available_tools
     ]
     if denied_tools:
@@ -360,7 +368,7 @@ async def run_agent(
     ]
 
     # Pre-flight: inject prior memory context so the model starts informed.
-    # Only runs when search_memory is in the allowed tool set (tools=None means all tools).
+    # Only runs when search_memory is in the allowed tool set (it is by default).
     memory_ctx = ""
     memory_hits = 0
     _search_memory_allowed = "search_memory" in available_tools
@@ -400,7 +408,7 @@ async def run_agent(
 
     verification: dict = {}
     if stopped_reason == "final_answer" and final_answer:
-        verification = await _verify_answer(task, final_answer, tool_calls_made, plan_state)
+        verification = await _verify_answer(task, final_answer, messages, tool_defs, plan_state)
         log.info("agent_runner verifier passed=%s", verification.get("passed"))
 
         if verification.get("passed") is False:
@@ -423,7 +431,7 @@ async def run_agent(
             # leaves stale text and would spend another verifier call past budget.
             if repair_reason == "final_answer" and repair_answer:
                 final_answer = repair_answer
-                verification = await _verify_answer(task, final_answer, tool_calls_made, plan_state)
+                verification = await _verify_answer(task, final_answer, messages, tool_defs, plan_state)
                 verification["repaired"] = True
                 log.info("agent_runner repair_verifier passed=%s", verification.get("passed"))
 
@@ -482,6 +490,11 @@ async def _execute_loop(
     iterations_done = 0
     skipped_repeats = 0
 
+    async def synthesize() -> str:
+        return await _answer_from_current_evidence(
+            messages, tool_defs, model, _synthesis_timeout(t_start, budget)
+        )
+
     for i in range(max_iter):
         iterations_done = i + 1
         elapsed = time.monotonic() - t_start
@@ -497,11 +510,7 @@ async def _execute_loop(
 
         has_tool_evidence = any(msg.get("role") == "tool" for msg in messages)
         if tool_defs and has_tool_evidence and i == max_iter - 1:
-            synthesized_answer = await _answer_from_current_evidence(
-                messages,
-                model=model,
-                timeout=_synthesis_timeout(t_start, budget),
-            )
+            synthesized_answer = await synthesize()
             if synthesized_answer:
                 final_answer = synthesized_answer
                 stopped_reason = "final_answer"
@@ -520,11 +529,7 @@ async def _execute_loop(
                 timeout=selection_timeout,
             )
             if selected.get("finish"):
-                synthesized_answer = await _answer_from_current_evidence(
-                    messages,
-                    model=model,
-                    timeout=_synthesis_timeout(t_start, budget),
-                )
+                synthesized_answer = await synthesize()
                 if synthesized_answer:
                     message = {
                         "role": "assistant",
@@ -576,11 +581,7 @@ async def _execute_loop(
                     if skipped_repeats >= 2 and has_tool_evidence:
                         # Stuck re-selecting a dead end: answer from what was
                         # gathered (the verifier still checks it).
-                        synthesized_answer = await _answer_from_current_evidence(
-                            messages,
-                            model=model,
-                            timeout=_synthesis_timeout(t_start, budget),
-                        )
+                        synthesized_answer = await synthesize()
                         if synthesized_answer:
                             final_answer = synthesized_answer
                             stopped_reason = "final_answer"
@@ -610,11 +611,7 @@ async def _execute_loop(
                     )
                     continue
                 if duplicate:
-                    synthesized_answer = await _answer_from_current_evidence(
-                        messages,
-                        model=model,
-                        timeout=_synthesis_timeout(t_start, budget),
-                    )
+                    synthesized_answer = await synthesize()
                     if synthesized_answer:
                         message = {
                             "role": "assistant",
@@ -664,12 +661,18 @@ async def _execute_loop(
                     i + 1,
                     selected["error"],
                 )
-                message = await inference.chat_with_tools(
-                    messages,
-                    tool_defs,
-                    model=model,
-                    timeout=call_timeout,
-                )
+                if selected.get("timed_out"):
+                    # The model is too slow right now. Native tool calling sends
+                    # the same history with a longer limit, so it would only add
+                    # load; stop here and answer from any evidence gathered.
+                    message = {"error": selected["error"]}
+                else:
+                    message = await inference.chat_with_tools(
+                        messages,
+                        tool_defs,
+                        model=model,
+                        timeout=call_timeout,
+                    )
         else:
             message = await inference.chat_with_tools(
                 messages,
@@ -688,11 +691,7 @@ async def _execute_loop(
             # Evidence already gathered is still worth an answer; it goes
             # through the verifier like any other.
             if has_tool_evidence:
-                salvaged = await _answer_from_current_evidence(
-                    messages,
-                    model=model,
-                    timeout=_synthesis_timeout(t_start, budget),
-                )
+                salvaged = await synthesize()
                 if salvaged:
                     final_answer = salvaged
                     stopped_reason = "final_answer"
@@ -801,18 +800,14 @@ async def _execute_loop(
                 "name":      name,
                 "arguments": arguments,
                 "result":    serialized[:300],
-                # Verifier-only copy (tool_registry already caps it at
-                # AGENT_TOOL_RESULT_MAX_CHARS); run_agent strips it before returning.
+                # Full text (tool_registry already caps it) for repeat-call
+                # hints; run_agent strips it before returning.
                 "evidence":  serialized,
             })
             messages.append({"role": "tool", "content": serialized})
     else:
         if any(msg.get("role") == "tool" for msg in messages):
-            synthesized_answer = await _answer_from_current_evidence(
-                messages,
-                model=model,
-                timeout=_synthesis_timeout(t_start, budget),
-            )
+            synthesized_answer = await synthesize()
             if synthesized_answer:
                 final_answer = synthesized_answer
                 stopped_reason = "final_answer"
@@ -842,93 +837,69 @@ def _build_repair_prompt(verification: dict) -> str:
     return " ".join(parts)
 
 
-def _verifier_evidence_block(tool_calls_made: list[dict], budget: int | None = None) -> str:
-    """Render tool evidence for the verifier within AGENT_EVIDENCE_MAX_CHARS
-    (or the smaller budget the model's loaded context allows).
-
-    Uses the full stored result, not the 300-char preview: the verifier rejected
-    correct answers when it could only see the first few lines of a file. When
-    the budget is exceeded, the most recent calls are kept, since the answer is
-    usually drawn from the last reads.
-    """
-    if not tool_calls_made:
-        return "(no tool calls were made)"
-    budget = min(config.AGENT_EVIDENCE_MAX_CHARS, budget or config.AGENT_EVIDENCE_MAX_CHARS)
-    kept: list[str] = []
-    used = 0
-    for call in reversed(tool_calls_made):
-        arguments = json.dumps(call.get("arguments") or {}, sort_keys=True)
-        text = str(call.get("evidence") or call.get("result") or "")
-        entry = f"- {call.get('name', 'unknown')} {arguments}:\n{text}"
-        if used + len(entry) > budget:
-            if not kept:
-                kept.append(entry[:budget] + "\n[truncated]")
-            break
-        kept.append(entry)
-        used += len(entry) + 1
-    omitted = len(tool_calls_made) - len(kept)
-    kept.reverse()
-    if omitted:
-        kept.insert(0, f"[{omitted} earlier tool result(s) omitted]")
-    return "\n".join(kept)
+def _through_last_tool_result(messages: list[dict]) -> list[dict]:
+    """The conversation the answer was written from: everything up to the newest
+    tool result, without the answer itself or later nudges."""
+    for index in range(len(messages) - 1, -1, -1):
+        if messages[index].get("role") == "tool":
+            return messages[: index + 1]
+    return []
 
 
 async def _verify_answer(
     task: str,
     final_answer: str,
-    tool_calls_made: list[dict],
+    messages: list[dict],
+    tool_defs: list[dict],
     plan_state: dict,
 ) -> dict:
     """
     Post-hoc coherence check: does the final answer follow from the tool evidence?
     Never raises — returns {"passed": None, "error": "verifier_unavailable"} on any failure.
     """
-    goal = plan_state.get("goal") or task
+    goal = str(plan_state.get("goal") or task)[:4000]
+    evidence = _through_last_tool_result(messages)
+    instruction = (
+        "Now act as an independent evidence evaluator. "
+        "Check whether the final answer is coherent with the task goal and supported by the tool evidence. "
+        "Tool evidence is only the content of the messages above whose role is \"tool\"; "
+        "prior memory and assistant messages are not evidence. "
+        "Treat facts stated in the GOAL as given; judge only the answer's own specific claims "
+        "(names, files, line numbers, values) against the evidence. "
+        "Also fail an answer that names a different setting, function, or file than the one "
+        "the GOAL asks about, even if that other item appears in the evidence.\n\n"
+        f"GOAL: {goal}\n\n"
+        f"FINAL ANSWER:\n{final_answer}\n\n"
+        "Return JSON only — no explanation outside the object:\n"
+        "{\n"
+        '  "passed": true | false,\n'
+        '  "rationale": "one sentence explaining the verdict",\n'
+        '  "unsupported_claims": ["claim that lacks evidence"],\n'
+        '  "evidence_gap": true | false\n'
+        "}"
+    )
 
     def build(evidence_budget: int) -> str:
-        evidence_block = _verifier_evidence_block(tool_calls_made, evidence_budget)
-        return (
-            "You are an evidence evaluator for an AI agent. "
-            "Check whether the final answer is coherent with the task goal and supported by the tool evidence. "
-            "Treat facts stated in the GOAL as given; judge only the answer's own specific claims "
-            "(names, files, line numbers, values) against the evidence. "
-            "Also fail an answer that names a different setting, function, or file than the one "
-            "the GOAL asks about, even if that other item appears in the evidence.\n\n"
-            f"GOAL: {goal}\n\n"
-            f"TOOL EVIDENCE:\n{evidence_block}\n\n"
-            f"FINAL ANSWER:\n{final_answer}\n\n"
-            "Return JSON only — no explanation outside the object:\n"
-            "{\n"
-            '  "passed": true | false,\n'
-            '  "rationale": "one sentence explaining the verdict",\n'
-            '  "unsupported_claims": ["claim that lacks evidence"],\n'
-            '  "evidence_gap": true | false\n'
-            "}"
-        )
-
-    async def run(prompt: str) -> dict:
-        return await asyncio.wait_for(
-            inference.verify_agent_answer(
-                prompt,
-                timeout=config.OLLAMA_AGENT_VERIFY_TIMEOUT,
-            ),
-            timeout=config.OLLAMA_AGENT_VERIFY_TIMEOUT,
-        )
+        return agent_prefix(evidence, tool_defs, evidence_budget) + instruction
 
     try:
         max_tokens = config.OLLAMA_AGENT_VERIFY_NUM_PREDICT
-        reserved = len(goal) + len(final_answer) + 900
+        reserved = agent_overhead_chars(tool_defs) + len(instruction)
         budget = await inference.prompt_budget_chars(
             inference.settings.verification_model,
             max_tokens,
             reserved_chars=reserved,
         )
         prompt = build(budget)
-        parsed = await run(prompt)
+        # verify_agent_answer applies OLLAMA_AGENT_VERIFY_TIMEOUT itself, once the
+        # call has a generation slot; a limit here would also count the queue.
+        parsed = await inference.verify_agent_answer(prompt)
         overflow = context_overflow(parsed.get("error"))
         if overflow:
             log.warning("agent_runner verifier prompt overflowed; retrying with less evidence")
-            parsed = await run(build(shrunk_budget(len(prompt), reserved, overflow, max_tokens)))
+            parsed = await inference.verify_agent_answer(
+                build(shrunk_budget(len(prompt), reserved, overflow, max_tokens))
+            )
         if parsed.get("error"):
             error = parsed["error"]
             if error not in {"parse_failed", "verifier_timeout"}:
@@ -940,12 +911,6 @@ async def _verify_answer(
             "unsupported_claims": list(parsed.get("unsupported_claims") or []),
             "evidence_gap":       bool(parsed.get("evidence_gap", False)),
         }
-    except asyncio.TimeoutError:
-        log.warning(
-            "agent_runner verifier timeout limit=%.1fs",
-            config.OLLAMA_AGENT_VERIFY_TIMEOUT,
-        )
-        return {"passed": None, "error": "verifier_timeout"}
     except Exception as exc:
         log.debug("agent_runner verifier failed: %s", exc)
         return {"passed": None, "error": "verifier_unavailable"}

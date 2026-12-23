@@ -28,9 +28,9 @@ All env vars live in `config.py` — never call `os.getenv()` anywhere else.
 
 | Task | Function |
 |------|----------|
-| Judgment, risks, synthesis, "what matters" | `ollama_client.generate_reasoning()` |
-| Code reading, pattern matching, generation | `ollama_client.generate()` |
-| Embeddings | `ollama_client.embed()` |
+| Judgment, risks, synthesis, "what matters" | `inference.generate_reasoning()` |
+| Code reading, pattern matching, generation | `inference.generate()` |
+| Embeddings | `inference.embed()` |
 
 Never use `generate()` for a task that is judgment. Never use `generate_reasoning()` for a task that is code pattern matching.
 

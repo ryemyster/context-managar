@@ -8,29 +8,11 @@ from datetime import datetime, timezone
 from urllib.parse import urlsplit
 import httpx as _httpx
 from fastapi import APIRouter, HTTPException, Request, Response as _Resp
-from .. import main
-from ..logger import TRACE
-from ..metrics import HEALTH_PROBE_TTL_S
+from .. import config, supabase_vector
+from ..inference import inference
+from ..logger import TRACE, log
+from ..metrics import HEALTH_PROBE_TTL_S, metrics
 
-class ConfigProxy:
-    def __getattr__(self, name): return getattr(main.config, name)
-config = ConfigProxy()
-
-class SupabaseProxy:
-    def __getattr__(self, name): return getattr(main.supabase_vector, name)
-supabase_vector = SupabaseProxy()
-
-class InferenceProxy:
-    def __getattr__(self, name): return getattr(main.inference, name)
-inference = InferenceProxy()
-
-class LogProxy:
-    def __getattr__(self, name): return getattr(main.log, name)
-log = LogProxy()
-
-class MetricsProxy:
-    def __getattr__(self, name): return getattr(main.metrics, name)
-metrics = MetricsProxy()
 from ..models import LogLevelRequest, LogLevelResponse
 from ..templates.usage_guide import get_usage_guide
 from ..stats_collector import artifact_summary as _artifact_summary, context_note_summary as _context_note_summary
@@ -85,10 +67,12 @@ def _public_urls(request: Request | None) -> tuple[str, str]:
     return base, mcp_url
 
 
-async def _embedding_probe(force: bool = False) -> dict:
-    cached = None if force else metrics.get_health_probe("embedding_round_trip")
+async def _embedding_probe() -> tuple[dict, list[float] | None]:
+    """Probe result plus the vector, which the vector-store probe reuses."""
+    cached = metrics.get_health_probe("embedding_round_trip")
     if cached:
-        return cached
+        return cached, None
+    vector = None
     started = datetime.now(tz=timezone.utc)
     t0 = time.monotonic()
     try:
@@ -112,11 +96,11 @@ async def _embedding_probe(force: bool = False) -> dict:
             "probe_ttl_s": HEALTH_PROBE_TTL_S,
         }
     metrics.update_health_probe("embedding_round_trip", result)
-    return result
+    return result, vector
 
 
-async def _vector_probe(force: bool = False) -> dict:
-    cached = None if force else metrics.get_health_probe("vector_round_trip")
+async def _vector_probe(embedding: list[float] | None) -> dict:
+    cached = metrics.get_health_probe("vector_round_trip")
     if cached:
         return cached
     started = datetime.now(tz=timezone.utc)
@@ -134,7 +118,9 @@ async def _vector_probe(force: bool = False) -> dict:
                 "probe_ttl_s": HEALTH_PROBE_TTL_S,
             }
         else:
-            embedding = await inference.embed("context-engine vector probe")
+            if not embedding:
+                # The embedding probe was cached and this one has just expired.
+                embedding = await inference.embed("context-engine health probe")
             if not embedding:
                 result = {
                     "ok": False,
@@ -187,8 +173,8 @@ async def health():
     vector_rows    = await supabase_vector.vector_row_count()
     repo_mounted   = config.REPO_ROOT.exists() and config.REPO_ROOT.is_dir()
     artifact_ok    = _artifact_store_writable()
-    embedding_probe = await _embedding_probe()
-    vector_probe = await _vector_probe()
+    embedding_probe, probe_vector = await _embedding_probe()
+    vector_probe = await _vector_probe(probe_vector)
     # Ollama loads a smaller context than num_ctx asks for when it does not fit
     # in free memory; long agent prompts are then trimmed to fit.
     loaded_context = None

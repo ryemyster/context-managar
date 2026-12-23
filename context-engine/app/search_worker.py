@@ -5,7 +5,6 @@ No LLM involved. Fast. Runs before any model call.
 """
 
 import re
-from pathlib import Path
 from . import config
 from .repo_reader import walk_repo, read_file, rel_path, safe_resolve
 
@@ -46,7 +45,7 @@ def find_in_repo(
     Search for query terms across all code files in base_path.
 
     Returns list of matches:
-      {path, line_no, line, context_before, context_after}
+      {path, line_no, line} plus symbol/symbol_line and also[] when known
 
     Deterministic — no model calls.
     """
@@ -91,8 +90,6 @@ def find_in_repo(
             "path":           path,
             "line_no":        best_index + 1,
             "line":           lines[best_index].rstrip(),
-            "context_before": lines[max(0, best_index - 2):best_index],
-            "context_after":  lines[best_index + 1:min(len(lines), best_index + 3)],
         }
         enclosing = enclosing_definition(lines, best_index)
         if enclosing:

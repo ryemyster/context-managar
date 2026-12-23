@@ -9,50 +9,15 @@ import json
 import re
 from pathlib import Path
 from fastapi import APIRouter, HTTPException, BackgroundTasks
-from .. import main
+from .. import agent_runner, artifact_store, config, supabase_vector, tool_registry
+from .. import markdown_writer as mw
+from ..context_builder import _issue_numbers, build_context
+from ..inference import inference
+from ..issue_auditor import collect_agent_evidence, findings_from_evidence, insufficient_evidence_findings
+from ..logger import log
+from ..metrics import metrics
+from ..repo_reader import read_file, safe_resolve
 
-class ConfigProxy:
-    def __getattr__(self, name): return getattr(main.config, name)
-config = ConfigProxy()
-
-class SupabaseProxy:
-    def __getattr__(self, name): return getattr(main.supabase_vector, name)
-supabase_vector = SupabaseProxy()
-
-class InferenceProxy:
-    def __getattr__(self, name): return getattr(main.inference, name)
-inference = InferenceProxy()
-
-class LogProxy:
-    def __getattr__(self, name): return getattr(main.log, name)
-log = LogProxy()
-
-class MwProxy:
-    def __getattr__(self, name): return getattr(main.mw, name)
-mw = MwProxy()
-
-class ArtifactStoreProxy:
-    def __getattr__(self, name): return getattr(main.artifact_store, name)
-artifact_store = ArtifactStoreProxy()
-
-class MetricsProxy:
-    def __getattr__(self, name): return getattr(main.metrics, name)
-metrics = MetricsProxy()
-
-class ToolRegistryProxy:
-    def __getattr__(self, name): return getattr(main.tool_registry, name)
-tool_registry = ToolRegistryProxy()
-
-class AgentRunnerProxy:
-    def __getattr__(self, name): return getattr(main.agent_runner, name)
-agent_runner = AgentRunnerProxy()
-def collect_agent_evidence(*a, **k): return main.collect_agent_evidence(*a, **k)
-def findings_from_evidence(*a, **k): return main.findings_from_evidence(*a, **k)
-def insufficient_evidence_findings(*a, **k): return main.insufficient_evidence_findings(*a, **k)
-def _issue_numbers(*a, **k): return main._issue_numbers(*a, **k)
-def build_context(*a, **k): return main.build_context(*a, **k)
-def safe_resolve(*a, **k): return main.safe_resolve(*a, **k)
-def read_file(*a, **k): return main.read_file(*a, **k)
 from ..models import (
     DraftRequest, DraftResponse, ScaffoldRequest, ScaffoldResponse, ScaffoldFileResult,
     ToolCallRequest, AgentRunRequest, AgentRunResponse, IssueAuditRequest, IssueAuditResponse
@@ -244,8 +209,23 @@ async def agents_tools():
     return {"tools": tools}
 
 
+# The model serves one call at a time, so overlapping runs only spend each other's
+# time budgets. Extra runs wait here with status "running".
+_agent_run_slots = asyncio.Semaphore(config.AGENT_RUN_CONCURRENCY)
+
+
 async def _run_agent_background(run_id: str, req: AgentRunRequest) -> None:
-    """Background worker for POST /agents/run."""
+    """Background worker for POST /agents/run. The run's time budget starts when
+    it gets a slot."""
+    queued = time.monotonic()
+    async with _agent_run_slots:
+        waited = time.monotonic() - queued
+        if waited >= 1:
+            log.info("agent/run waited %.1fs for a run slot run_id=%s", waited, run_id)
+        await _run_agent_now(run_id, req)
+
+
+async def _run_agent_now(run_id: str, req: AgentRunRequest) -> None:
     # Defensive guard only. Individual model turns are bounded inside the agent.
     _wall_limit = config.OLLAMA_AGENT_TIMEOUT + config.OLLAMA_AGENT_CALL_TIMEOUT
     started = time.monotonic()
@@ -367,7 +347,7 @@ async def _run_agent_background(run_id: str, req: AgentRunRequest) -> None:
 
         vector_warnings = await supabase_vector.store_artifact_record(artifacts["record"], source_type="agent_run")
         if vector_warnings:
-            response_payload["warnings"] = vector_warnings
+            response_payload["warnings"] = warnings + vector_warnings
             artifact_store.write_record(
                 event_id=run_id,
                 tool="agents/run",
@@ -416,7 +396,7 @@ async def agents_run(req: AgentRunRequest, background_tasks: BackgroundTasks):
 
     Body:
       task            — what to accomplish (required)
-      tools           — tool names to enable; empty = all tools
+      tools           — tool names to enable; empty = the evidence-gathering tools
       max_iterations  — default 10
       system_prompt   — override the default system prompt
 
@@ -489,7 +469,7 @@ async def _run_issue_audit_background(
             use_vector=req.use_vector,
             force_issue_audit=True,
         )
-        evidence_matrix = collect_agent_evidence(scoped_paths)
+        evidence_matrix = await asyncio.to_thread(collect_agent_evidence, scoped_paths)
         deterministic_findings = findings_from_evidence(evidence_matrix, _issue_numbers(task, req.focus))
 
         written = mw.write_context(

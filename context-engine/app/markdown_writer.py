@@ -13,6 +13,7 @@ Every output file includes:
 Keep output concise — Claude reads this to orient, then verifies source.
 """
 
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 from . import config
@@ -32,20 +33,39 @@ def write(filename: str, content: str) -> str:
     return str(out)
 
 
+def _evictable_files() -> list[Path]:
+    """Artifact files that may be deleted to stay under the size limit.
+
+    Never the event log, curated context notes, or records of unfinished runs
+    (written in the last day; a finished run's record is rewritten at the end).
+    """
+    files = [f for f in config.OUTPUT_DIR.iterdir() if f.is_file() and f.name != "events.jsonl"]
+    recent = time.time() - 86400
+    for folder in ("records", "markdown"):
+        directory = config.OUTPUT_DIR / folder
+        if directory.is_dir():
+            files.extend(
+                f for f in directory.iterdir()
+                if f.is_file()
+                and not f.name.startswith("context_note-")
+                and f.stat().st_mtime < recent
+            )
+    return files
+
+
 def _evict_if_needed() -> None:
-    """Delete oldest files in OUTPUT_DIR until total size is under ARTIFACTS_MAX_MB."""
+    """Delete the oldest artifact files until OUTPUT_DIR is under ARTIFACTS_MAX_MB."""
     if config.ARTIFACTS_MAX_MB <= 0:
         return
     limit = config.ARTIFACTS_MAX_MB * 1024 * 1024
-    files = sorted(
-        [f for f in config.OUTPUT_DIR.iterdir() if f.is_file()],
-        key=lambda f: f.stat().st_mtime,
-    )
-    total = sum(f.stat().st_size for f in files)
-    while total > limit and files:
-        oldest = files.pop(0)
-        total -= oldest.stat().st_size
-        oldest.unlink(missing_ok=True)
+    total = sum(f.stat().st_size for f in config.OUTPUT_DIR.rglob("*") if f.is_file())
+    if total <= limit:
+        return
+    for f in sorted(_evictable_files(), key=lambda f: f.stat().st_mtime):
+        if total <= limit:
+            break
+        total -= f.stat().st_size
+        f.unlink(missing_ok=True)
 
 
 def _list(items: list[str], prefix: str = "-") -> str:

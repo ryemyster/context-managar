@@ -19,6 +19,8 @@ Code model is used here (not reasoning) because:
 - /diff-summary is the right home for the reasoning model (risk analysis)
 """
 
+import asyncio
+
 from . import config
 from .repo_reader import walk_repo, read_file, rel_path, safe_resolve, build_snippet_block
 from .logger import log
@@ -27,14 +29,14 @@ from . import supabase_vector
 from .inference import inference
 
 def _string_list(max_items: int) -> dict:
-    return {"type": "array", "items": {"type": "string"}, "maxItems": max_items}
+    return {"type": "array", "items": {"type": "string", "maxLength": 200}, "maxItems": max_items}
 
 # Constrains the synthesis JSON so it always parses; mirrors the prompt in
 # build_context(). Audit rows follow the contract that prompt describes.
 _CONTEXT_SCHEMA = {
     "type": "object",
     "properties": {
-        "summary": {"type": "string"},
+        "summary": {"type": "string", "maxLength": 1000},
         "risks": _string_list(6),
         "suggested_files": _string_list(12),
         "audit_table": {
@@ -55,7 +57,7 @@ _CONTEXT_SCHEMA = {
                     },
                     "evidence_files": _string_list(8),
                     "missing_evidence": _string_list(6),
-                    "recommendation": {"type": "string"},
+                    "recommendation": {"type": "string", "maxLength": 200},
                 },
                 "required": [
                     "issue",
@@ -206,7 +208,7 @@ async def build_context(
                 all_files.append(rp)
                 snippets.append((rp, content))
         else:
-            files = walk_repo(base)
+            files = await asyncio.to_thread(walk_repo, base)
             discovered_files.extend(rel_path(f) for f in files)
             limit = max(1, config.MAX_FILES_PER_SCAN // max(1, len(paths)))
             for f in files[:limit]:
@@ -228,7 +230,9 @@ async def build_context(
     if focus:
         query = " ".join(focus)
         for path in scoped_prefixes:
-            focus_matches.extend(find_in_repo(query, path, max_results=config.MAX_SNIPPETS_PER_QUERY))
+            focus_matches.extend(await asyncio.to_thread(
+                find_in_repo, query, path, max_results=config.MAX_SNIPPETS_PER_QUERY
+            ))
 
         seen_match_paths: set[str] = set()
         scoped_matches: list[dict] = []
@@ -297,19 +301,6 @@ async def build_context(
         all_files[:20]
     )
     suggested_files = [p for p in suggested_files if _existing_scoped_path(p, scoped_prefixes)]
-
-    existing_paths = {s[0] for s in snippets}
-    for path in suggested_files[:20]:
-        if path in existing_paths:
-            continue
-        try:
-            f = safe_resolve(path)
-            content = read_file(f)
-            if content:
-                snippets.insert(0, (path, content))
-                existing_paths.add(path)
-        except Exception:
-            pass
 
     # ── 5. ONE code model call — synthesis only (uses qwen2.5-coder:3b) ─────
     focus_str = ", ".join(focus) if focus else "general"

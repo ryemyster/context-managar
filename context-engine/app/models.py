@@ -265,7 +265,7 @@ class ToolCallRequest(BaseModel):
 
 class AgentRunRequest(BaseModel):
     task: str
-    tools: list[str] = []           # empty = all tools enabled
+    tools: list[str] = []           # empty = tool_registry.DEFAULT_AGENT_TOOLS
     max_iterations: int = 10
     system_prompt: Optional[str] = None
     allowed_scopes: Optional[list[str]] = None   # None = all scopes permitted

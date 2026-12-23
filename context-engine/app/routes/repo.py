@@ -6,44 +6,18 @@ import time
 import asyncio
 from pathlib import Path
 from fastapi import APIRouter, HTTPException, Body
-from .. import main
+from .. import artifact_store, config, supabase_vector
+from .. import markdown_writer as mw
+from ..context_builder import build_context
+from ..dependency_mapper import map_dependencies
+from ..diff_reviewer import review_diff
+from ..inference import inference
+from ..logger import log
+from ..repo_reader import build_snippet_block, read_file, safe_resolve
+from ..route_extractor import extract_routes
+from ..scanner import scan_directory
+from ..search_worker import extract_imports, find_in_repo
 
-class ConfigProxy:
-    def __getattr__(self, name): return getattr(main.config, name)
-config = ConfigProxy()
-
-class SupabaseProxy:
-    def __getattr__(self, name): return getattr(main.supabase_vector, name)
-supabase_vector = SupabaseProxy()
-
-class InferenceProxy:
-    def __getattr__(self, name): return getattr(main.inference, name)
-inference = InferenceProxy()
-
-class LogProxy:
-    def __getattr__(self, name): return getattr(main.log, name)
-log = LogProxy()
-
-class MwProxy:
-    def __getattr__(self, name): return getattr(main.mw, name)
-mw = MwProxy()
-
-class ArtifactStoreProxy:
-    def __getattr__(self, name): return getattr(main.artifact_store, name)
-artifact_store = ArtifactStoreProxy()
-
-def safe_resolve(*a, **k): return main.safe_resolve(*a, **k)
-def read_file(*a, **k): return main.read_file(*a, **k)
-def rel_path(*a, **k): return main.rel_path(*a, **k)
-def walk_repo(*a, **k): return main.walk_repo(*a, **k)
-def build_snippet_block(*a, **k): return main.build_snippet_block(*a, **k)
-def find_in_repo(*a, **k): return main.find_in_repo(*a, **k)
-def extract_imports(*a, **k): return main.extract_imports(*a, **k)
-def extract_routes(*a, **k): return main.extract_routes(*a, **k)
-def map_dependencies(*a, **k): return main.map_dependencies(*a, **k)
-def scan_directory(*a, **k): return main.scan_directory(*a, **k)
-def review_diff(*a, **k): return main.review_diff(*a, **k)
-def build_context(*a, **k): return main.build_context(*a, **k)
 from ..models import (
     ScanRequest, FindRequest, DependenciesRequest, RoutesRequest,
     ReadRequest, SummarizeRequest, ContextRequest, DiffRequest,
@@ -54,14 +28,15 @@ from ..response_shaper import limits_for, reference, read_response, shaped_respo
 router = APIRouter()
 
 # Constrains the /summarize JSON so it always parses; mirrors the prompt in summarize().
-# maxItems keeps the reply inside the output cap (Ollama enforces it).
+# maxItems and maxLength keep the reply inside the output cap (Ollama enforces both);
+# a model that writes long items is otherwise cut off mid-object.
 _SUMMARY_SCHEMA = {
     "type": "object",
     "properties": {
-        "purpose": {"type": "string"},
-        "dependencies": {"type": "array", "items": {"type": "string"}, "maxItems": 15},
-        "risks": {"type": "array", "items": {"type": "string"}, "maxItems": 5},
-        "architectural_notes": {"type": "array", "items": {"type": "string"}, "maxItems": 5},
+        "purpose": {"type": "string", "maxLength": 300},
+        "dependencies": {"type": "array", "items": {"type": "string", "maxLength": 80}, "maxItems": 15},
+        "risks": {"type": "array", "items": {"type": "string", "maxLength": 200}, "maxItems": 5},
+        "architectural_notes": {"type": "array", "items": {"type": "string", "maxLength": 200}, "maxItems": 5},
     },
     "required": ["purpose", "dependencies", "risks", "architectural_notes"],
     "additionalProperties": False,
@@ -169,7 +144,7 @@ async def find(req: FindRequest):
     t0 = time.monotonic()
     log.debug("POST /find query=%r path=%s", req.query, req.path or "/")
     detail, max_results, max_chars = limits_for(req)
-    matches = find_in_repo(req.query, req.path, max_results=max_results + 1)
+    matches = await asyncio.to_thread(find_in_repo, req.query, req.path, max_results=max_results + 1)
 
     # Build snippet block from top matches
     match_snippets: list[tuple[str, str]] = []
@@ -238,7 +213,7 @@ async def routes(req: RoutesRequest = Body(default_factory=RoutesRequest)):
     log.debug("POST /routes")
     detail, max_results, max_chars = limits_for(req)
     base = safe_resolve(req.path) if req.path and req.path != "." else None
-    routes_data = extract_routes(base)
+    routes_data = await asyncio.to_thread(extract_routes, base)
 
     api_routes = routes_data["api_routes"]
     if api_routes:
@@ -319,7 +294,7 @@ async def dependencies(req: DependenciesRequest):
     t0 = time.monotonic()
     log.debug("POST /dependencies path=%s", req.path or "/")
     detail, max_results, max_chars = limits_for(req)
-    dep_data = map_dependencies(req.path)
+    dep_data = await asyncio.to_thread(map_dependencies, req.path)
     written  = mw.write_dependencies(req.path, dep_data)
     asyncio.create_task(supabase_vector.store_artifact(written))
     log.debug("POST /dependencies done dur=%.2fs", time.monotonic() - t0)

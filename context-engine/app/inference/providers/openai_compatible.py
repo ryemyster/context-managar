@@ -6,10 +6,9 @@ from ...logger import log
 from ._http import raise_with_detail
 from ..models import (
     ChatRequest,
+    EmbeddingBatchRequest,
     EmbeddingRequest,
     GenerationRequest,
-    ModelCapabilities,
-    ProviderCapabilities,
 )
 
 
@@ -107,6 +106,16 @@ class OpenAICompatibleProvider:
         data = response.json().get("data") or []
         return data[0].get("embedding") if data else None
 
+    async def embed_batch(self, request: EmbeddingBatchRequest) -> list[list[float]]:
+        response = await self.get_client().post(
+            "/embeddings",
+            json={"model": request.model, "input": request.texts},
+            timeout=request.timeout,
+        )
+        raise_with_detail(response)
+        data = sorted(response.json().get("data") or [], key=lambda item: item.get("index", 0))
+        return [item["embedding"] for item in data]
+
     async def list_models(self) -> list[str]:
         try:
             response = await self.get_client().get("/models", timeout=5.0)
@@ -116,25 +125,8 @@ class OpenAICompatibleProvider:
             log.debug("openai-compatible list_models failed: %s", exc)
         return []
 
-    async def health(self) -> bool:
-        return bool(await self.list_models())
-
     async def loaded_models(self) -> list[str]:
         return []
 
     async def loaded_context(self, model: str) -> int | None:
         return None
-
-    async def capabilities(self) -> ProviderCapabilities:
-        return ProviderCapabilities(
-            provider=self.name,
-            models=[
-                ModelCapabilities(
-                    name=model,
-                    tools=True,
-                    json=True,
-                    streaming=True,
-                )
-                for model in await self.list_models()
-            ],
-        )

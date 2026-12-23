@@ -161,13 +161,12 @@ Current local state:
 ```text
 Context Engine API authentication: disabled
 Context Engine MCP bind address: 127.0.0.1
-Context Engine REST bind address: 0.0.0.0
+Context Engine REST bind address: 127.0.0.1
 ```
 
-Because REST currently binds to all interfaces, either:
-
-1. enable `CONTEXT_ENGINE_API_KEY`, or
-2. change the native service to bind REST to `127.0.0.1`.
+REST is local-only by default. To serve other machines, set
+`CONTEXT_ENGINE_HOST` and `CONTEXT_ENGINE_API_KEY` in `.env` together, then
+re-run `scripts/install-native.sh`.
 
 `/health`, `/healthcheck`, and `/setup` intentionally bypass Context Engine API
 authentication.

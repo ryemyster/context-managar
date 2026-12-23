@@ -2,36 +2,17 @@
 vector.py — vector search and indexing routes.
 """
 
+import asyncio
 import time
 from fastapi import APIRouter
-from .. import main
+from .. import config, supabase_vector
+from .. import markdown_writer as mw
+from ..inference import inference
+from ..logger import log
+from ..repo_reader import read_file, rel_path, safe_resolve, walk_repo
+from ..utils import chunk_text
 
 
-class ConfigProxy:
-    def __getattr__(self, name): return getattr(main.config, name)
-config = ConfigProxy()
-
-class SupabaseProxy:
-    def __getattr__(self, name): return getattr(main.supabase_vector, name)
-supabase_vector = SupabaseProxy()
-
-class InferenceProxy:
-    def __getattr__(self, name): return getattr(main.inference, name)
-inference = InferenceProxy()
-
-class LogProxy:
-    def __getattr__(self, name): return getattr(main.log, name)
-log = LogProxy()
-
-class MwProxy:
-    def __getattr__(self, name): return getattr(main.mw, name)
-mw = MwProxy()
-
-def safe_resolve(*a, **k): return main.safe_resolve(*a, **k)
-def walk_repo(*a, **k): return main.walk_repo(*a, **k)
-def read_file(*a, **k): return main.read_file(*a, **k)
-def rel_path(*a, **k): return main.rel_path(*a, **k)
-def chunk_text(*a, **k): return main.chunk_text(*a, **k)
 from ..models import IndexRequest, VectorSearchRequest
 from ..response_shaper import limits_for, reference, shaped_response
 
@@ -126,8 +107,8 @@ async def index(req: IndexRequest):
     ONLY uses nomic-embed-text (embed model). No qwen calls.
     This keeps memory pressure low and avoids model swaps during indexing.
 
-    Run this before a coding session, not during one.
-    On 8GB RAM CPU-only: ~1-2s per file. 80 files ≈ 2-3 minutes.
+    New chunks are embedded and stored in batches. Chunks a file no longer
+    contains are removed once the file's current chunks are stored.
     """
     available = await supabase_vector.is_available()
     if not available:
@@ -149,38 +130,21 @@ async def index(req: IndexRequest):
     for path in req.paths:
         try:
             base  = safe_resolve(path) if path and path != "." else config.REPO_ROOT
-            files = walk_repo(base)
+            files = await asyncio.to_thread(walk_repo, base)
 
             for f in files[:config.MAX_FILES_PER_SCAN]:
                 content = read_file(f)
                 if not content.strip():
                     continue
-
-                rp = rel_path(f)
-
-                # Chunk into ~500-char pieces with 50-char overlap
-                chunks = chunk_text(content, chunk_size=500, overlap=50)
-
-                for chunk in chunks:
-                    if not chunk.strip():
-                        continue
-
-                    h = supabase_vector.chunk_hash(rp, chunk)
-
-                    if not req.force and await supabase_vector.already_indexed(h):
-                        skipped += 1
-                        continue
-
-                    embedding = await inference.embed(f"{rp}\n{chunk}")
-                    if embedding is None:
-                        errors += 1
-                        continue
-
-                    ok = await supabase_vector.upsert_chunk(rp, chunk, embedding)
-                    if ok:
-                        indexed += 1
-                    else:
-                        errors += 1
+                done, known, failed = await supabase_vector.index_chunks(
+                    rel_path(f),
+                    chunk_text(content, chunk_size=500, overlap=50),
+                    force=req.force,
+                    prune=True,
+                )
+                indexed += done
+                skipped += known
+                errors += failed
 
         except Exception as e:
             log.warning("index error path=%s: %s", path, e)

@@ -8,7 +8,7 @@ Reads route files for HTTP method detection via regex.
 import re
 from pathlib import Path
 from . import config
-from .repo_reader import walk_repo, read_file, rel_path, safe_resolve
+from .repo_reader import walk_repo, read_file, rel_path
 
 AUTH_TERMS = {"auth", "login", "session", "token", "jwt", "oauth", "signin", "signup", "logout"}
 

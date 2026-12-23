@@ -50,7 +50,7 @@ def get_usage_guide(
         "ReAct-loop tools, not MCP tool names. Valid values: `scan_directory`, `find_in_code`, `read_file`, `grep`, "
         "`health_check`, `search_memory`, `update_plan` (see `GET /agents/tools` for schemas). Do not pass MCP tool "
         "names like `summarize_file`, `vector_search`, or `investigate_codebase` itself. Leave `tools` empty to enable "
-        "all internal tools; unrecognized entries are dropped with a warning in the response rather than failing the run.\n\n"
+        "every tool except `health_check` and `update_plan`; unrecognized entries are dropped with a warning in the response rather than failing the run.\n\n"
 
         "## 3. Operational Workflow\n"
         "When executing repository tasks, follow this sequence:\n"
@@ -84,6 +84,8 @@ def get_usage_guide(
         "**Rules for Orchestrators:**\n"
         "- Await Interactive endpoints directly.\n"
         "- If an agent or endpoint returns clarification questions, answer them before resuming; do not retry the same broad task unchanged.\n"
+        "- Model calls and agent runs are queued and handled one at a time. A queued run reports `running`; starting more "
+        "runs in parallel does not finish them sooner.\n"
         "- Poll Background loops on their status endpoints; never block the main thread.\n"
         "- If a call returns a partial result or `stopped_reason: timeout`, retry with a narrower scope.\n"
         "- If an agent run returns `stopped_reason: max_iterations`, either increase `max_iterations` or narrow the task. "

@@ -7,7 +7,7 @@ import pytest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "context-engine"))
 
-from app import config, metrics_sink
+from app import config
 from app.metrics import MetricsStore
 from app.metrics_sink import MetricsSink, connect
 

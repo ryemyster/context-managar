@@ -111,7 +111,7 @@ cat > "$PLIST" <<PLIST
     <key>CONTEXT_ENGINE_MCP_RUN_TIMEOUT</key>
     <string>${CONTEXT_ENGINE_MCP_RUN_TIMEOUT:-900}</string>
     <key>CONTEXT_ENGINE_MCP_POLL_INTERVAL</key>
-    <string>${CONTEXT_ENGINE_MCP_POLL_INTERVAL:-1}</string>
+    <string>${CONTEXT_ENGINE_MCP_POLL_INTERVAL:-3}</string>
     <key>OUTPUT_DIR</key>
     <string>${OUTPUT_DIR}</string>
     <key>MCP_INLINE_LIMIT</key>

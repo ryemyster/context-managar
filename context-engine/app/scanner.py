@@ -5,8 +5,8 @@ Deterministic first: walk, read, extract imports.
 Model call last: one synthesis call on the collected snippet block.
 """
 
+import asyncio
 import time
-from pathlib import Path
 from . import config
 from .repo_reader import walk_repo, read_file, rel_path, safe_resolve, build_snippet_block
 from .search_worker import extract_imports
@@ -17,8 +17,8 @@ from .logger import log
 _SCAN_SCHEMA = {
     "type": "object",
     "properties": {
-        "summary": {"type": "string"},
-        "patterns": {"type": "array", "items": {"type": "string"}, "maxItems": 6},
+        "summary": {"type": "string", "maxLength": 800},
+        "patterns": {"type": "array", "items": {"type": "string", "maxLength": 120}, "maxItems": 6},
     },
     "required": ["summary", "patterns"],
     "additionalProperties": False,
@@ -41,7 +41,7 @@ async def scan_directory(path: str = "") -> dict:
     base = safe_resolve(path)
     log.debug("scan start path=%s max_files=%d", base, config.MAX_FILES_PER_SCAN)
 
-    files = walk_repo(base)
+    files = await asyncio.to_thread(walk_repo, base)
     file_paths = [rel_path(f) for f in files]
     log.debug("scan walk done files=%d dur=%.2fs", len(files), time.monotonic() - t0)
 
@@ -78,7 +78,6 @@ Respond with exactly this structure:
     log.debug("scan done path=%s files=%d dur=%.2fs", path or "/", len(file_paths), time.monotonic() - t0)
     return {
         "files":        file_paths,
-        "snippets":     snippets,
         "summary":      summary,
         "patterns":     patterns,
         "dependencies": ext_deps[:60],

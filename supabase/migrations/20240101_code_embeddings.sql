@@ -1,65 +1,47 @@
--- Code embeddings table for context-engine vector search
--- Run this in your Supabase SQL editor or via supabase db push
+-- Code embeddings table for context-engine vector search: repo code + curated notes.
+-- Engine output goes to code_embeddings_archive (see the later migrations).
 --
--- Requires: pgvector extension
+-- Matches the live table as of 2026-12-22. Earlier revisions of this file used a
+-- bigint id, indexed_at, and an ivfflat index, which the project never had.
 -- Embedding model: nomic-embed-text (768 dimensions)
 
--- Enable pgvector
-create extension if not exists vector;
+create extension if not exists vector with schema extensions;
 
--- Drop and recreate if schema changes
--- (comment this out if you want to preserve existing data)
--- drop table if exists code_embeddings;
-
-create table if not exists code_embeddings (
-  id          bigserial primary key,
-  path        text        not null,
-  chunk       text        not null,
-  chunk_hash  text        not null,
-  embedding   vector(768),
-  indexed_at  timestamptz default now(),
-
-  constraint code_embeddings_hash_unique unique (chunk_hash)
+create table if not exists public.code_embeddings (
+  id          uuid primary key default gen_random_uuid(),
+  path        text not null,
+  chunk       text not null,
+  chunk_hash  text,
+  embedding   extensions.vector(768),
+  metadata    jsonb default '{}'::jsonb,
+  created_at  timestamp default now()
 );
 
--- Index for fast similarity search
--- ivfflat is appropriate for CPU Supabase (no GPU)
--- lists = 50 is good for up to ~50k rows
-create index if not exists code_embeddings_embedding_idx
-  on code_embeddings
-  using ivfflat (embedding vector_cosine_ops)
-  with (lists = 50);
+create unique index if not exists idx_code_embeddings_chunk_hash
+  on public.code_embeddings (chunk_hash);
+create index if not exists idx_code_embeddings_path
+  on public.code_embeddings (path);
+create index if not exists idx_code_embeddings_embedding
+  on public.code_embeddings using hnsw (embedding extensions.vector_cosine_ops);
 
--- Index for path lookups
-create index if not exists code_embeddings_path_idx
-  on code_embeddings (path);
+-- No policies: only the service role can read or write.
+alter table public.code_embeddings enable row level security;
 
--- Match function used by context-engine /vector-search and /context
-create or replace function match_code_embeddings(
-  query_embedding vector(768),
-  match_count     int     default 8,
-  match_threshold float   default 0.6
+create or replace function public.match_code_embeddings(
+  query_embedding extensions.vector,
+  match_count     integer default 8,
+  match_threshold double precision default 0.3
 )
-returns table (
-  id          bigint,
-  path        text,
-  chunk       text,
-  similarity  float
-)
-language sql stable
+returns table (id uuid, path text, chunk text, similarity double precision)
+language plpgsql
+set search_path to 'public', 'extensions'
 as $$
-  select
-    id,
-    path,
-    chunk,
-    1 - (embedding <=> query_embedding) as similarity
-  from code_embeddings
-  where 1 - (embedding <=> query_embedding) > match_threshold
-  order by embedding <=> query_embedding
+begin
+  return query
+  select ce.id, ce.path, ce.chunk, 1 - (ce.embedding <=> query_embedding) as similarity
+  from public.code_embeddings ce
+  where 1 - (ce.embedding <=> query_embedding) > match_threshold
+  order by ce.embedding <=> query_embedding
   limit match_count;
+end;
 $$;
-
--- Useful queries for maintenance
--- SELECT path, count(*) FROM code_embeddings GROUP BY path ORDER BY count DESC;
--- DELETE FROM code_embeddings WHERE path = 'src/old-file.ts';
--- SELECT count(*) FROM code_embeddings;

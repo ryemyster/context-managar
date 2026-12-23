@@ -63,12 +63,12 @@ It also exposes individual deterministic endpoints (scan, find, summarize, conte
 
 | Mode | TLS | Auth | LOG_FORMAT |
 |------|-----|------|------------|
-| Local native | none by default | recommended because REST binds `0.0.0.0` | `text` |
+| Local native | none by default | optional; REST binds `127.0.0.1` | `text` |
 | Cloud | TLS at reverse proxy | set `CONTEXT_ENGINE_API_KEY` | `json` |
 
-The native installer starts REST on `0.0.0.0:8088`; it is not localhost-only.
-Use the macOS firewall or enable `CONTEXT_ENGINE_API_KEY`. The MCP transport
-defaults to `127.0.0.1:8089`. For cloud deployments, put a TLS-terminating
+The native installer starts REST on `127.0.0.1:8088`. To serve other machines,
+set `CONTEXT_ENGINE_HOST` in `.env` together with `CONTEXT_ENGINE_API_KEY`. The
+MCP transport defaults to `127.0.0.1:8089`. For cloud deployments, put a TLS-terminating
 proxy in front of uvicorn and require the API key on every non-health request.
 
 ---
@@ -176,9 +176,9 @@ The engine runs a think → act loop:
 
 1. Receives a task via `POST /agents/run`
 2. Pre-flight: auto-injects prior memory from `search_memory` (if not scope-restricted)
-3. Calls the configured agent model with tool definitions: `search_memory`, `update_plan`, `scan_directory`, `find_in_code`, `read_file`, `grep`, `health_check`
+3. Calls the configured agent model with tool definitions: `search_memory`, `scan_directory`, `find_in_code`, `read_file`, `grep` (`update_plan` and `health_check` only when named in `tools`)
 4. Model calls tools → `ToolResult` envelopes (ok, error_type, retryable, recovery_hint, candidates) fed back as observations; a `needs_confirmation` error includes candidate paths so the model can self-correct on bad paths
-5. Model may call `update_plan` to record its goal and steps as first-class plan state
+5. When enabled, the model may call `update_plan` to record its goal and steps as first-class plan state
 6. Loops until the model produces a final answer, or hits max_iterations / timeout
 7. Post-hoc verifier (`_verify_answer`) checks coherence of the final answer against tool evidence; if it fails, a repair pass re-runs the loop with unsupported claims injected, then re-verifies
 8. Result persisted to Supabase + disk; poll `GET /agents/run/status/{run_id}` for completion
@@ -633,7 +633,7 @@ Inference and agent workflows that produce artifacts write to two places:
 1. **Supabase cloud** — embedded + upserted as vector chunks (primary, searchable across sessions)
 2. **Disk backup** — `$OUTPUT_DIR` (default: `~/Library/Application Support/context-store/artifacts/`)
 
-LRU eviction: when the disk dir exceeds `ARTIFACTS_MAX_MB` (default 50 MB), the oldest files are deleted automatically on each write. Disk copies are expendable — Supabase is the source of truth.
+LRU eviction: when the disk dir exceeds `ARTIFACTS_MAX_MB` (default 50 MB), the oldest files (including `records/` and `markdown/`, but never curated context notes) are deleted automatically on each write. Disk copies are expendable — Supabase is the source of truth.
 
 ```bash
 du -sh ~/Library/Application\ Support/context-store/artifacts/
@@ -663,7 +663,8 @@ supabase db query --linked "SELECT count(*) FROM code_embeddings;"
 
 ```bash
 # 1. Wipe
-supabase db query --linked "TRUNCATE code_embeddings;"
+# Never TRUNCATE code_embeddings: it also holds curated context notes.
+# force re-embeds in place and removes chunks a file no longer has.
 
 # 2. Re-index
 curl -s -X POST http://localhost:8088/index \

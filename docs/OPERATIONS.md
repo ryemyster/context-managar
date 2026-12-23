@@ -6,7 +6,7 @@ Two launchd services, one Python process each:
 
 | Service | Plist | Port | Purpose |
 |---------|-------|------|---------|
-| REST API | `life.ascendvent.context-manager.plist` | `0.0.0.0:8088` | REST endpoints and agent runtime |
+| REST API | `life.ascendvent.context-manager.plist` | `127.0.0.1:8088` | REST endpoints and agent runtime |
 | MCP transport | `life.ascendvent.context-engine-mcp.plist` | `127.0.0.1:8089/mcp` | Streamable HTTP MCP adapter |
 
 Both auto-start on login and restart on crash (`KeepAlive=true`). No Docker. No rebuild step — it's plain Python.
@@ -289,7 +289,7 @@ Inference and agent workflows that produce artifacts write to two places:
 1. **Supabase cloud** — embedded + upserted as vector chunks (primary, searchable across sessions)
 2. **Disk backup** — `~/Library/Application Support/context-store/artifacts/` (crash recovery only)
 
-LRU eviction kicks in when the artifacts dir exceeds `ARTIFACTS_MAX_MB` (default 50 MB) — oldest files deleted on each write. Disk copies are expendable; Supabase is the source of truth.
+LRU eviction kicks in when the artifacts dir exceeds `ARTIFACTS_MAX_MB` (default 50 MB) — oldest files deleted on each write, including `records/` and `markdown/`, but never curated context notes. Disk copies are expendable; Supabase is the source of truth.
 
 ```bash
 # Check disk usage
@@ -382,7 +382,8 @@ supabase db query --linked "SELECT count(*) FROM code_embeddings;"
 Only needed after a schema change or to clear stale embeddings.
 
 ```bash
-supabase db query --linked "TRUNCATE code_embeddings;"
+# Never TRUNCATE code_embeddings: it also holds curated context notes.
+# force re-embeds in place and removes chunks a file no longer has.
 curl -s -X POST http://localhost:8088/index \
   -H "Content-Type: application/json" \
   -d '{"paths": ["ascendvent/checkin-ascendvent/app", "ascendvent/founderos/src"], "force": true}'

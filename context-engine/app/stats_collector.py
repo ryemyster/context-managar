@@ -35,7 +35,11 @@ RANGES_S: dict[str, float | None] = {
 }
 OUTCOME_ORDER = ["verified", "unverified", "partial", "failed", "running"]
 LATENCY_KINDS = ("request", "mcp_tool", "inference", "vector", "agent_run")
-SYNC_VECTOR_OPS = ("supabase_upsert_chunk", "supabase_already_indexed", "supabase_search")
+# The first two were replaced by the batched operations; kept so history still charts.
+SYNC_VECTOR_OPS = (
+    "supabase_upsert_chunk", "supabase_already_indexed",
+    "supabase_upsert_batch", "supabase_path_hashes", "supabase_delete_stale", "supabase_search",
+)
 # Health polling (including this dashboard's own poller) would otherwise
 # dominate the REST latency trend and the slow-request count.
 MONITORING_REQUEST_KEYS = frozenset({"GET /healthcheck", "GET /health", "GET /stats", "GET /debug"})
@@ -619,7 +623,7 @@ class StatsCollector:
 
     def sync(self, start: float | None, latency: dict[str, Any]) -> dict[str, Any]:
         vector = {entry["key"]: entry for entry in latency["series"]["vector"]}
-        embed = [entry for entry in latency["series"]["inference"] if entry["key"].startswith("embed:")]
+        embed = [entry for entry in latency["series"]["inference"] if entry["key"].startswith(("embed:", "embed_batch:"))]
         rows = self._query(
             "SELECT ts, detail_json FROM health_checks WHERE target = 'rest_deep' AND ts >= ? ORDER BY ts",
             (start or 0,),

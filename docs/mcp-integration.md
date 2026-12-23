@@ -149,7 +149,7 @@ client timeouts.
 | `CONTEXT_ENGINE_MCP_PORT` | `8089` | MCP service port |
 | `CONTEXT_ENGINE_MCP_REQUEST_TIMEOUT` | `120` | Individual REST request timeout in seconds |
 | `CONTEXT_ENGINE_MCP_RUN_TIMEOUT` | `900` | Agent or issue-audit polling deadline |
-| `CONTEXT_ENGINE_MCP_POLL_INTERVAL` | `1` | Poll interval in seconds |
+| `CONTEXT_ENGINE_MCP_POLL_INTERVAL` | `3` | Poll interval in seconds |
 | `OUTPUT_DIR` | `~/Library/Application Support/context-store/artifacts` | Artifact store used for MCP summary/reference records |
 | `MCP_INLINE_LIMIT` | `1000` | Serialized payload byte limit before `mode="auto"` returns an artifact reference |
 
@@ -158,6 +158,18 @@ However, `scripts/install-mcp.sh` currently omits that variable from the
 generated launchd plist. The persistent MCP service therefore cannot call an
 authenticated REST service until the installer is updated or the plist is
 modified explicitly. The default MCP bind address remains loopback-only.
+
+## Client Timeouts
+
+Calls stream: the server answers at once and sends `notifications/progress` every
+15 seconds until the result is ready, so clients that watch for progress do not
+drop a long investigation. Still set a client `timeout` above
+`CONTEXT_ENGINE_MCP_RUN_TIMEOUT` (see `config/claude-code.mcp.json.example`).
+
+If Claude Code times out after 60 seconds, look for a second `context-engine`
+entry without a `timeout`. A project-scoped `.mcp.json`, including one in a parent
+folder such as `~/.mcp.json`, overrides the user-scoped entry.
+`claude mcp get context-engine` shows which one is in use.
 
 ## Response Modes
 

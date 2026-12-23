@@ -16,7 +16,7 @@ context-engine/
     inference/         — provider-neutral generation, chat, and embeddings
       config.py        — provider endpoints, credentials, and role models
     models.py          — Pydantic request/response models
-    markdown_writer.py — write_*() per endpoint + LRU eviction (_evict_if_needed)
+    markdown_writer.py — write_*() per endpoint + LRU eviction incl. records/ + markdown/ (_evict_if_needed)
     supabase_vector.py — pgvector client + store_artifact() background indexer
     diff_reviewer.py   — /diff-summary logic
     context_builder.py — /context orchestration
@@ -63,7 +63,8 @@ Code outside `app/inference/` must not import provider implementations.
 
 ## Service management (launchd)
 
-Current deployment is native Python/uvicorn. REST binds `0.0.0.0:8088`. Plist:
+Current deployment is native Python/uvicorn. REST binds `127.0.0.1:8088`
+(`CONTEXT_ENGINE_HOST` in `.env` overrides it). Plist:
 `~/Library/LaunchAgents/life.ascendvent.context-manager.plist`
 
 The MCP transport is a separate service:
@@ -246,7 +247,9 @@ supabase db query --linked "SELECT count(*) FROM code_embeddings;"
 ## Artifacts — output store
 
 Inference and agent workflows that produce artifacts write two places:
-1. **Supabase cloud** — embedded + upserted as vector chunks (primary, searchable across sessions)
+1. **Supabase cloud** — embedded + upserted as vector chunks (primary, searchable across sessions).
+   Engine output goes to `code_embeddings_archive`; `code_embeddings` holds only repo code and
+   curated notes. Agent memory (`search_memory`) reads both; `/vector-search` reads the second
 2. **Disk backup** — `~/Library/Application Support/context-store/artifacts/` (crash recovery)
 
 **LRU eviction:** when the artifacts dir exceeds `ARTIFACTS_MAX_MB` (default 50MB), oldest files
@@ -271,8 +274,8 @@ rm ~/Library/Application\ Support/context-store/artifacts/*.md
 If you need to wipe and re-seed vector data (e.g. schema changed, stale embeddings):
 
 ```bash
-# 1. Wipe cloud table
-supabase db query --linked "TRUNCATE code_embeddings;"
+# 1. Do NOT truncate code_embeddings: it also holds curated context notes.
+#    force re-embeds every chunk in place and removes chunks a file no longer has.
 
 # 2. Re-index via the engine (re-embeds from source files)
 curl -s -X POST http://localhost:8088/index \
@@ -346,5 +349,10 @@ curl -s -X POST http://localhost:8088/context \
 - Keep `mcp_http_server.py` as a persistent transport wrapper over `mcp_server.py`
 - Put primary delegation tools before advanced direct tools and keep descriptions explicit about preferring `investigate_codebase`
 - `CONTEXT_ENGINE_API_KEY` in `config.py` — empty disables auth, non-empty
-  enforces it; health/setup endpoints remain exempt. REST currently binds
-  `0.0.0.0`, so an empty key is not inherently localhost-only.
+  enforces it; health/setup endpoints remain exempt. REST binds
+  `127.0.0.1` by default; never set `CONTEXT_ENGINE_HOST` wider without a key.
+- Model calls go through the generation queue in `inference/service.py`; timeouts start
+  when a call gets its slot. Do not wrap them in an outer `wait_for`
+- Agent steps (select, answer, verify) must build prompts with `agent_prefix()` and put
+  step-specific text last, or Ollama re-reads all the evidence on every step
+- MCP tool schemas live only in `mcp_server.TOOLS`
