@@ -48,7 +48,7 @@ Primary tools:
 |---|---|---|
 | `investigate_codebase` | `POST /agents/run`, then status polling | Default for repository investigation |
 | `load_context` | `POST /context` | Bounded pre-task context |
-| `review_diff` | `POST /diff-summary` | Risk review after edits |
+| `review_diff` | `POST /diff-summary` | Risk review after edits; send the whole diff, it is reviewed in parts |
 | `audit_issue` | Issue-auditor start, then status polling | Evidence-based issue audit |
 | `store_context_note` | `POST /store-context-note` | Durable curated plans, decisions, and triage notes |
 
@@ -69,15 +69,26 @@ Prefer `investigate_codebase` over manually chaining advanced tools. Advanced
 tools are for bounded primitive retrieval when the caller already knows the
 single operation it needs.
 
+Pick the tool by the job:
+
+- **Exact name, text or file:** your own search (`rg`, `find`, `ls`), or
+  `find_in_code` if you have no shell.
+- **Comparing lists, counting, or finding everything missing or unused:** a script.
+- **How one function, file or behavior works:** `investigate_codebase`.
+
 Ask one narrow question per `investigate_codebase` call: one function, file or
 behavior, with its path when known. Split a multi-part question into separate
 calls and send them one at a time, because runs share one local model. Check each
 answer against the cited source before relying on it. Treat an answer marked
 `[NOT VERIFIED` as a lead, not a fact.
 
+If one of the first two kinds is sent to `investigate_codebase` anyway, the engine
+answers two of them by script, without the model: which names in a document are
+missing from a folder (give both paths), and where one exact name is used.
+
 Every client receives this rule in the server instructions and in the
 `investigate_codebase` description; REST callers get it from `/setup`. The text
-lives in `NARROW_QUESTION_RULE` in `app/templates/usage_guide.py`.
+lives in `DELEGATION_RULE` in `app/templates/usage_guide.py`.
 
 Discovery endpoints are reference-first by default. `/scan`, `/find`,
 `/routes`, `/dependencies`, and `/vector-search` default to `detail="summary"`
@@ -158,7 +169,7 @@ client timeouts.
 | `CONTEXT_ENGINE_MCP_HOST` | `127.0.0.1` | MCP bind address |
 | `CONTEXT_ENGINE_MCP_PORT` | `8089` | MCP service port |
 | `CONTEXT_ENGINE_MCP_REQUEST_TIMEOUT` | `120` | Individual REST request timeout in seconds |
-| `CONTEXT_ENGINE_MCP_RUN_TIMEOUT` | `900` | Agent or issue-audit polling deadline |
+| `CONTEXT_ENGINE_MCP_RUN_TIMEOUT` | `900` | Agent or issue-audit polling deadline, and the limit for `review_diff` |
 | `CONTEXT_ENGINE_MCP_POLL_INTERVAL` | `3` | Poll interval in seconds |
 | `OUTPUT_DIR` | `~/Library/Application Support/context-store/artifacts` | Artifact store used for MCP summary/reference records |
 | `MCP_INLINE_LIMIT` | `1000` | Serialized payload byte limit before `mode="auto"` returns an artifact reference |

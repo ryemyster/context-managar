@@ -32,7 +32,7 @@ async def test_initialize_prioritizes_delegation():
     assert result["protocolVersion"] == mcp.PROTOCOL_VERSION
     assert result["serverInfo"]["name"] == "context-engine"
     assert "Prefer investigate_codebase" in result["instructions"]
-    assert mcp.NARROW_QUESTION_RULE in result["instructions"]
+    assert mcp.DELEGATION_RULE in result["instructions"]
 
 
 @pytest.mark.asyncio
@@ -61,7 +61,7 @@ async def test_tools_list_has_primary_tools_first_and_advanced_tools_last():
         "scaffold_files",
     ]
     assert "PRIMARY DELEGATION TOOL" in tools[0]["description"]
-    assert mcp.NARROW_QUESTION_RULE in tools[0]["description"]
+    assert mcp.DELEGATION_RULE in tools[0]["description"]
     assert "Large outputs are written to artifacts" in tools[0]["description"]
     assert "required_paths" in tools[0]["inputSchema"]["properties"]
     assert all(tool["inputSchema"]["additionalProperties"] is False for tool in tools)
@@ -200,6 +200,8 @@ async def test_sync_tools_route_to_existing_rest_endpoints(tool, endpoint):
         "POST",
         endpoint,
         payload={"value": "unchanged"},
+        # A large diff takes several model calls, longer than an ordinary request.
+        **({"timeout": mcp.RUN_TIMEOUT} if tool == "review_diff" else {}),
     )
 
 

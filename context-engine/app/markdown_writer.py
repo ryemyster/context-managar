@@ -329,6 +329,8 @@ def write_diff(
     test_recs: list[str],
     diff_manifest: dict | None = None,
     risk_findings: list[dict] | None = None,
+    not_reviewed: list[str] | None = None,
+    document_check: dict | None = None,
 ) -> str:
     from hashlib import md5
     slug = md5(summary[:100].encode()).hexdigest()[:8]
@@ -348,7 +350,13 @@ _Generated: {ts()} — Model: {inference.settings.reasoning_model}_
 - Files touched: {manifest.get("file_count", len(files_touched))}
 - Source files: {manifest.get("source_file_count", 0)}
 - Test files: {manifest.get("test_file_count", 0)}
-- Truncated for model: {manifest.get("truncated_for_model", False)}
+- Parts reviewed: {manifest.get("parts_reviewed", 0)} of {manifest.get("parts", 0)}
+
+## Not Reviewed
+{_list([*(not_reviewed or []), *manifest.get("generated_files_skipped", [])])}
+
+## Names in Changed Documents That No Code File Has
+{_list([f"{item['document']}:{item['line']}: {item['name']}" for item in (document_check or {}).get("names_not_found", [])])}
 
 ## Files Touched ({manifest.get("file_count", len(files_touched))})
 {_list(files_touched)}

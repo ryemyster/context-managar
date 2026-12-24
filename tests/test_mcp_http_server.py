@@ -70,7 +70,7 @@ async def test_initialize_handshake_is_still_served():
 
     assert result["serverInfo"]["name"] == "context-engine"
     assert "Prefer investigate_codebase" in result["instructions"]
-    assert mcp_server.NARROW_QUESTION_RULE in result["instructions"]
+    assert mcp_server.DELEGATION_RULE in result["instructions"]
 
 
 @pytest.mark.asyncio

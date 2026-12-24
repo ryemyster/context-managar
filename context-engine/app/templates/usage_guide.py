@@ -2,9 +2,13 @@
 usage_guide.py — Clean, concise integration guide for connecting client agents.
 """
 
-# The one copy of this rule: /setup, the MCP server instructions and the
+# Which tool fits which job, and how to ask. The one copy of this rule: /setup, the MCP server instructions and the
 # investigate_codebase description all use it, so every client sees the same text.
-NARROW_QUESTION_RULE = (
+DELEGATION_RULE = (
+    "Pick the tool by the job. For an exact name, text or file, use your own search "
+    "(rg, find, ls), or find_in_code without a shell. To compare lists, count, or find "
+    "everything missing or unused, write a script. Use investigate_codebase for how one "
+    "function, file or behavior works. "
     "Ask one narrow question per investigate_codebase call: one function, file or "
     "behavior, with its path when known. Split a multi-part question into separate "
     "calls and send them one at a time, because runs share one local model. Check "
@@ -39,7 +43,10 @@ def get_usage_guide(
         "- **MCP Delegation Contract**: This service is an MCP-connected junior engineering assistant. Prefer the "
         "`investigate_codebase` MCP tool for delegated repository work; use direct REST endpoints only for bounded "
         "primitive retrieval or service operations.\n"
-        f"- **One Narrow Question**: {NARROW_QUESTION_RULE}\n"
+        f"- **Choosing a Tool**: {DELEGATION_RULE}\n"
+        "- **Script Answers**: Two kinds of `investigate_codebase` question are answered by a script, without the "
+        "model: which names in a document are missing from a folder (give both paths), and where one exact name is "
+        "used. The result has `verification.method: script`. Name `tools` in the request to use the agent instead.\n"
         "- **Path Contract**: Every repository path must be relative to `REPO_ROOT` and prefixed with `owner/repo` "
         "(e.g., `ryemyster/context-manager/context-engine/app`). Never pass bare paths (`.`, `/`, or `src`).\n"
         "- **Required Evidence**: When a delegation must inspect specific source files, pass their exact paths in "
@@ -57,7 +64,9 @@ def get_usage_guide(
         "- **Scope Contract**: `allowed_scopes` accepts capability scopes only: `repo:read`, `memory:read`, and `engine:read`. "
         "Put path restrictions in the task text, not in `allowed_scopes`.\n"
         "- **Diff Verification**: Always call `/diff-summary` (with `git diff`) after any workspace modification to "
-        "assess changes and test recommendations.\n"
+        "assess changes and test recommendations. Send the whole diff: it is reviewed in parts of 8,000 characters, about "
+        "20 seconds each, and `not_reviewed` lists anything left out. `document_check` lists names in changed documents "
+        "that no code file in the repository has.\n"
         "- **Internal Tool Allowlist**: `investigate_codebase`'s optional `tools` argument allowlists *internal* "
         "ReAct-loop tools, not MCP tool names. Valid values: `scan_directory`, `find_in_code`, `read_file`, `grep`, "
         "`health_check`, `search_memory`, `update_plan` (see `GET /agents/tools` for schemas). Do not pass MCP tool "
@@ -90,7 +99,7 @@ def get_usage_guide(
         "| `/vector-search` | Interactive | 90s | Semantic index lookup |\n"
         f"| `/scan`, `/find`, `/routes`, `/dependencies`, `/summarize` | Interactive | {ollama_timeout}s | Codebase metadata & snippet extraction |\n"
         f"| `/context`, `/draft`, `/scaffold` | Interactive | {ollama_timeout}s | Code and context generation |\n"
-        f"| `/diff-summary` | Interactive/Sync | {reason_timeout}s | Deep change assessment & risk review |\n"
+        f"| `/diff-summary` | Interactive/Sync | {reason_timeout}s per part | Deep change assessment & risk review, one part per 8,000 characters |\n"
         f"| `/agents/run`, `/agents/issue-auditor/run` | Async (Poll) | {agent_timeout}s (Total) | Deep agent runs; poll status every 10–30s (max {call_timeout}s per call) |\n"
         f"| `GET /agents/tools` | Interactive | — | Lists valid internal `tools` allowlist names and schemas for `/agents/run` |\n\n"
         "**Rules for Orchestrators:**\n"

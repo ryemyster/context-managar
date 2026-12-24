@@ -511,6 +511,7 @@ async def store_context_note(req: StoreContextNoteRequest):
 async def diff_summary(req: DiffRequest):
     """
     Summarize a git diff: changes, risks, test recommendations.
+    A large diff is reviewed in parts; `not_reviewed` lists anything left out.
     Writes: /output/diff-{hash}.md
     Always writes an artifact — including on model error or timeout.
     """
@@ -526,6 +527,8 @@ async def diff_summary(req: DiffRequest):
         test_recs=result["test_recommendations"],
         diff_manifest=result.get("diff_manifest"),
         risk_findings=result.get("risk_findings"),
+        not_reviewed=result["not_reviewed"],
+        document_check=result["document_check"],
     )
     artifact_ms = int((time.monotonic() - t_artifact) * 1000)
 
@@ -545,6 +548,8 @@ async def diff_summary(req: DiffRequest):
         "risk_findings":        result.get("risk_findings", []),
         "files_touched":        result["files_touched"],
         "diff_manifest":        result.get("diff_manifest", {}),
+        "not_reviewed":         result["not_reviewed"],
+        "document_check":       result["document_check"],
         "test_recommendations": result["test_recommendations"],
         "model_error":          result["model_error"],
         "timing_ms":            timing,

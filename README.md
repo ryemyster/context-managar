@@ -141,7 +141,7 @@ A separate stats dashboard runs at `http://localhost:9333` (`scripts/install-sta
 | POST | `/summarize` | fast | Summarize a single file |
 | POST | `/routes` | fast | Extract Next.js / FastAPI route references |
 | POST | `/dependencies` | none | Map import references (deterministic) |
-| POST | `/diff-summary` | reasoning | Risk-annotated diff review |
+| POST | `/diff-summary` | reasoning | Risk-annotated diff review, in parts of 8,000 characters; `not_reviewed` lists anything left out, `document_check` lists names in changed documents that no code file has |
 
 ### Vector store
 
@@ -175,13 +175,14 @@ Interactive API docs: http://localhost:8088/docs
 The engine runs a think → act loop:
 
 1. Receives a task via `POST /agents/run`
-2. Pre-flight: auto-injects prior memory from `search_memory` (if not scope-restricted)
-3. Calls the configured agent model with tool definitions: `search_memory`, `scan_directory`, `find_in_code`, `read_file`, `grep` (`update_plan` and `health_check` only when named in `tools`)
-4. Model calls tools → `ToolResult` envelopes (ok, error_type, retryable, recovery_hint, candidates) fed back as observations; a wrong path is corrected when exactly one file or directory in the repository has that name, and otherwise a `needs_confirmation` error lists candidate paths. The first read of a large file includes a list of its definitions and their line numbers
-5. When enabled, the model may call `update_plan` to record its goal and steps as first-class plan state
-6. Loops until the model produces a final answer, or hits max_iterations / timeout
-7. Post-hoc verifier (`_verify_answer`) checks coherence of the final answer against tool evidence; if it fails, a repair pass re-runs the loop with unsupported claims injected, then re-verifies
-8. Result persisted to Supabase + disk; poll `GET /agents/run/status/{run_id}` for completion
+2. Answers by script, without the model, when the question is which names in a document are missing from a folder, or where one exact name is used (`direct_answers.py`; `verification.method` is `script`). Naming `tools` or a `system_prompt` skips this
+3. Pre-flight: auto-injects prior memory from `search_memory` (if not scope-restricted), then searches the named paths for the question's names and words and adds the best matching lines (`search_first.py`; `AGENT_SEARCH_FIRST_CHARS=0` turns this off)
+4. Calls the configured agent model with tool definitions: `search_memory`, `scan_directory`, `find_in_code`, `read_file`, `grep` (`update_plan` and `health_check` only when named in `tools`)
+5. Model calls tools → `ToolResult` envelopes (ok, error_type, retryable, recovery_hint, candidates) fed back as observations; a wrong path is corrected when exactly one file or directory in the repository has that name, and otherwise a `needs_confirmation` error lists candidate paths. The first read of a large file includes a list of its definitions and their line numbers
+6. When enabled, the model may call `update_plan` to record its goal and steps as first-class plan state
+7. Loops until the model produces a final answer, or hits max_iterations / timeout
+8. Post-hoc verifier (`_verify_answer`) checks coherence of the final answer against tool evidence; if it fails, a repair pass re-runs the loop with unsupported claims injected, then re-verifies
+9. Result persisted to Supabase + disk; poll `GET /agents/run/status/{run_id}` for completion
 
 Response includes: `final_answer`, `tool_calls_made`, `iterations`, `stopped_reason` (`final_answer` | `max_iterations` | `timeout` | `model_error` | `coverage_incomplete` | `verification_failed` | `verification_unavailable`), `memory_context_used`, `memory_hits`, `plan_state`, `verification` (`{passed, rationale, unsupported_claims, evidence_gap, repaired?}`)
 

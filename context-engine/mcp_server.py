@@ -25,7 +25,7 @@ os.environ.setdefault(
 sys.path.insert(0, os.path.dirname(__file__))
 from app import artifact_store, tool_registry
 from app.metrics_sink import sink as metrics_sink
-from app.templates.usage_guide import NARROW_QUESTION_RULE
+from app.templates.usage_guide import DELEGATION_RULE
 
 
 ENGINE_BASE = os.getenv("CONTEXT_ENGINE_URL", "http://localhost:8088").rstrip("/")
@@ -55,7 +55,7 @@ DISCOVERY_LIMIT_SCHEMA = {
 INSTRUCTIONS = (
     "Context Engine is a junior engineer. Prefer "
     "investigate_codebase for repository investigation instead of manually "
-    f"chaining advanced retrieval tools. {NARROW_QUESTION_RULE} "
+    f"chaining advanced retrieval tools. {DELEGATION_RULE} "
     "The existing REST agent owns planning, "
     "repository exploration, memory, verification, repair passes, and evidence. "
     "The senior engineer owns architecture decisions and all repository writes. "
@@ -133,7 +133,7 @@ TOOLS = [
         "investigate_codebase",
         (
             "PRIMARY DELEGATION TOOL. Delegate a repository investigation to the "
-            f"Context Engine junior engineer. {NARROW_QUESTION_RULE} Prefer this for codebase questions "
+            f"Context Engine junior engineer. {DELEGATION_RULE} Prefer this for codebase questions "
             "instead of manually chaining scan, search, summarize, or dependency "
             "tools. The existing agent searches memory, "
             "scans and reads repository files, verifies its answer, runs repair "
@@ -227,6 +227,9 @@ TOOLS = [
         (
             "Review a git diff through the existing POST /diff-summary workflow. "
             "Returns the summary, risks, touched files, and test recommendations. "
+            "Large diffs are reviewed in parts, about 20 seconds each, so send the whole diff; "
+            "`not_reviewed` lists anything left out. For changed documents, `document_check` "
+            "lists names that no code file in the repository has. "
             "Use after edits; do not perform diff analysis in the MCP adapter."
         ),
         {
@@ -663,7 +666,10 @@ def _summarize_payload(name: str, payload: dict[str, Any]) -> str:
         risks = len(payload.get("risks") or [])
         summary = _first_text(payload.get("summary"), limit=180)
         breakdown = f" ({source} source, {tests} test)" if source is not None and tests is not None else ""
-        return f"Diff review touched {files} files{breakdown} and found {risks} risks. {summary}".strip()
+        checked = payload.get("document_check") or {}
+        stale = [item.get("name", "") for item in checked.get("names_not_found") or []]
+        documents = f" Names in changed documents that no code file has: {', '.join(stale[:10])}." if stale else ""
+        return f"Diff review touched {files} files{breakdown} and found {risks} risks.{documents} {summary}".strip()
     if name == "audit_issue":
         findings = len(payload.get("findings") or [])
         status = payload.get("status", "complete")
@@ -913,7 +919,7 @@ async def _dispatch_tool(name: str, arguments: dict[str, Any]) -> dict[str, Any]
         result = await _request_json("POST", "/context", payload=rest_arguments)
         return _classify_response(name, original_arguments, result, response_mode)
     if name == "review_diff":
-        result = await _request_json("POST", "/diff-summary", payload=rest_arguments)
+        result = await _request_json("POST", "/diff-summary", payload=rest_arguments, timeout=RUN_TIMEOUT)
         return _classify_response(name, original_arguments, result, response_mode)
     if name == "audit_issue":
         initial = await _request_json(

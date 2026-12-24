@@ -6,11 +6,22 @@ Do not delegate to `/draft` or `/scaffold` for novel architecture, auth/security
 **Hard constraint:** the scout is read-only. All output goes to `~/Library/Application Support/context-store/artifacts/` as Markdown.
 Always verify actual source files before editing — output files are scout reports, not ground truth.
 
+Pick the tool by the job:
+
+- **Exact name, text or file:** your own search (`rg`, `find`, `ls`), or
+  `find_in_code` if you have no shell.
+- **Comparing lists, counting, or finding everything missing or unused:** a script.
+- **How one function, file or behavior works:** `investigate_codebase`.
+
 Ask one narrow question per `investigate_codebase` call: one function, file or
 behavior, with its path when known. Split a multi-part question into separate
 calls and send them one at a time, because runs share one local model. Check each
 answer against the cited source before relying on it. Treat an answer marked
 `[NOT VERIFIED` as a lead, not a fact.
+
+If one of the first two kinds is sent to `investigate_codebase` anyway, the engine
+answers two of them by script, without the model: which names in a document are
+missing from a folder (give both paths), and where one exact name is used.
 
 ### Workflow: find → assess → read → act → verify
 
@@ -75,7 +86,7 @@ underlying files have not changed this session — do not re-call the endpoint u
 
 ### Scout vs. Explore agents
 
-Use localhost:8088 for **broad scan work** — code quality audits, smell detection, coverage analysis, finding where a concept lives across the codebase. The scout does the scanning; Claude reviews and applies.
+Use localhost:8088 to find where a concept lives (`/find`, `/vector-search`) and to explain one piece of code (`investigate_codebase`). Do not ask it for audits, coverage or anything that means checking a whole list: script those.
 
 Use Explore agents only for **targeted file location** — "find the file that owns this specific route or behaviour." When an Explore agent reports a finding, treat it as a lead — verify against source files before acting.
 
