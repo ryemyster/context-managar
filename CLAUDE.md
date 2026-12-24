@@ -32,6 +32,7 @@ context-engine/
     metrics_sink.py    — persists metric samples + health checks to SQLite
     stats_collector.py — dashboard aggregation (metrics DB + artifact store)
     request_log.py     — one row per request: who asked, who answered, result, tokens
+    indexer.py         — /index: plan, space check, store changes, retire deleted files
     archive_policy.py  — which archive rows may be purged; everything else is kept
     model_usage.py     — token counts the model server reported for the last call
     static/stats/      — dashboard page, script and styles (no external assets)

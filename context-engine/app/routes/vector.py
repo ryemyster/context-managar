@@ -2,15 +2,12 @@
 vector.py — vector search and indexing routes.
 """
 
-import asyncio
 import time
 from fastapi import APIRouter
-from .. import config, supabase_vector
+from .. import indexer, supabase_vector
 from .. import markdown_writer as mw
 from ..inference import inference
 from ..logger import log
-from ..repo_reader import read_file, rel_path, safe_resolve, walk_repo
-from ..utils import chunk_text
 
 
 from ..models import IndexRequest, VectorSearchRequest
@@ -107,8 +104,9 @@ async def index(req: IndexRequest):
     ONLY uses nomic-embed-text (embed model). No qwen calls.
     This keeps memory pressure low and avoids model swaps during indexing.
 
-    New chunks are embedded and stored in batches. Chunks a file no longer
-    contains are removed once the file's current chunks are stored.
+    Every file under the paths is covered. Rows of deleted files move to the
+    archive. A run that would take the database past 80% of its limit is refused
+    before anything changes; dry_run reports the same plan without acting on it.
     """
     available = await supabase_vector.is_available()
     if not available:
@@ -123,42 +121,6 @@ async def index(req: IndexRequest):
             "written_to": "",
         }
 
-    indexed = 0
-    skipped = 0
-    errors  = 0
-
-    for path in req.paths:
-        try:
-            base  = safe_resolve(path) if path and path != "." else config.REPO_ROOT
-            files = await asyncio.to_thread(walk_repo, base)
-
-            for f in files[:config.MAX_FILES_PER_SCAN]:
-                content = read_file(f)
-                if not content.strip():
-                    continue
-                done, known, failed = await supabase_vector.index_chunks(
-                    rel_path(f),
-                    chunk_text(content, chunk_size=500, overlap=50),
-                    force=req.force,
-                    prune=True,
-                )
-                indexed += done
-                skipped += known
-                errors += failed
-
-        except Exception as e:
-            log.warning("index error path=%s: %s", path, e)
-            errors += 1
-
-    log.debug("POST /index done indexed=%d skipped=%d errors=%d", indexed, skipped, errors)
-    written = mw.write_index_report(req.paths, indexed, skipped, errors)
-
-    return {
-        "paths":      req.paths,
-        "indexed":    indexed,
-        "skipped":    skipped,
-        "errors":     errors,
-        "available":  True,
-        "reason":     "",
-        "written_to": written,
-    }
+    result = await indexer.run(req.paths, force=req.force, dry_run=req.dry_run)
+    written = mw.write_index_report(req.paths, result)
+    return {"paths": req.paths, "available": True, **result, "written_to": written}

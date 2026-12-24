@@ -148,7 +148,7 @@ A separate stats dashboard runs at `http://localhost:9333` (`scripts/install-sta
 
 | Method | Path | Model | Description |
 |--------|------|-------|-------------|
-| POST | `/index` | embedding | Embed + upsert code chunks into Supabase |
+| POST | `/index` | embedding | Index every file under the paths; moves deleted files to the archive; refuses to go past 80% of the database limit. `dry_run: true` previews |
 | POST | `/vector-search` | embedding | Semantic search across indexed chunks; returns references by default |
 
 Discovery endpoints default to `detail: "summary"` and return `{id, title,

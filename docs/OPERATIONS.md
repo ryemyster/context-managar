@@ -76,6 +76,18 @@ An estimate, from one formula (`stats_collector.saved_tokens`):
 Tokens used by the local model are measured, not estimated. Set
 `STATS_INPUT_PRICE_PER_M` to also show the saving in dollars.
 
+### Indexing
+
+```bash
+bash scripts/index.sh owner/repo preview    # files, chunks and space needed; changes nothing
+bash scripts/index.sh owner/repo
+```
+
+`/index` covers every file under a path and only embeds what changed. Files that are gone
+from disk leave the search table; their rows move to the archive. A run that would take
+the database past 80% of `SUPABASE_DB_LIMIT_MB` is refused before anything changes.
+Nothing re-indexes on its own yet.
+
 ### Database space
 
 The System tab shows how full the Supabase database is, how fast it grew over the last

@@ -101,6 +101,7 @@ def get_usage_guide(
         "| `/health`, `/stats` | Interactive | 90s | Dependency probes and rolling operational metrics |\n"
         "| `/store-context-note` | Interactive | 90s | Durable curated note write plus immediate indexing |\n"
         "| `/agents/run/close` | Interactive | 90s | Keep, forget or mark wrong up to 50 finished runs by id |\n"
+        "| `/index` | Interactive | Minutes for a large project | Covers every file; `dry_run: true` previews the space needed; refuses past 80% of the database limit |\n"
         "| `/vector-search` | Interactive | 90s | Semantic index lookup |\n"
         f"| `/scan`, `/find`, `/routes`, `/dependencies`, `/summarize` | Interactive | {ollama_timeout}s | Codebase metadata & snippet extraction |\n"
         f"| `/context`, `/draft`, `/scaffold` | Interactive | {ollama_timeout}s | Code and context generation |\n"

@@ -151,6 +151,7 @@ class VectorSearchRequest(DiscoveryOptions):
 class IndexRequest(BaseModel):
     paths: list[str] = ["."]
     force: bool = False
+    dry_run: bool = False   # report what would change and the space it needs, and change nothing
 
 
 NoteScope = Literal["repo", "project", "session", "global"]
