@@ -9,10 +9,15 @@ agent instructions after registering the `context-engine` MCP server.
 A junior engineer is available through the `context-engine` MCP server.
 
 For non-trivial repository investigations, call `investigate_codebase` and give
-it one bounded task, exact owner/repo-relative paths, focus symbols, a numbered
-output contract, and explicit read-only constraints. Let the existing Context
+it exact owner/repo-relative paths and focus symbols. Let the existing Context
 Engine Agent plan, search memory, scan, grep, read, verify, and repair its
 answer.
+
+Ask one narrow question per `investigate_codebase` call: one function, file or
+behavior, with its path when known. Split a multi-part question into separate
+calls and send them one at a time, because runs share one local model. Check each
+answer against the cited source before relying on it. Treat an answer marked
+`[NOT VERIFIED` as a lead, not a fact.
 
 Use `load_context` for a bounded pre-task context bundle, `review_diff` after
 editing, `audit_issue` for evidence-based issue investigation, and
@@ -36,11 +41,11 @@ final conclusions.
 If Context Engine is unavailable, continue without it.
 ```
 
-Example delegation:
+Example delegation. Ask about uncovered routes or tests in separate calls:
 
 ```text
 investigate_codebase(
-  task="Read-only authentication inventory for owner/repo. Inspect owner/repo/src and owner/repo/tests. Focus on AuthMiddleware and agent routes. Return: (1) protected routes, (2) uncovered routes, (3) evidence files, (4) tests, and (5) verification. Do not write files. Do not redesign authentication. Do not invent missing code."
+  task="In owner/repo/src/auth/middleware.ts, which routes does AuthMiddleware skip?"
 )
 ```
 

@@ -6,6 +6,12 @@ Do not delegate to `/draft` or `/scaffold` for novel architecture, auth/security
 **Hard constraint:** the scout is read-only. All output goes to `~/Library/Application Support/context-store/artifacts/` as Markdown.
 Always verify actual source files before editing — output files are scout reports, not ground truth.
 
+Ask one narrow question per `investigate_codebase` call: one function, file or
+behavior, with its path when known. Split a multi-part question into separate
+calls and send them one at a time, because runs share one local model. Check each
+answer against the cited source before relying on it. Treat an answer marked
+`[NOT VERIFIED` as a lead, not a fact.
+
 ### Workflow: find → assess → read → act → verify
 
 **Step 1 — Discover:** `investigate_codebase`, `/find`, `/vector-search`, or `/scan`. Goal: candidate references, not content.
