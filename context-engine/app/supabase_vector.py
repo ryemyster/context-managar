@@ -34,6 +34,7 @@ _vector_checked_at: float | None = None
 _check_lock = asyncio.Lock()
 _RECHECK_AFTER_S = 60.0              # how long a failed check is trusted
 _BATCH_SIZE = 32                     # chunks per embedding call and per upsert
+_RETIRE_BATCH = 50                   # rows with their vectors, moved per request
 
 
 def _headers() -> dict[str, str]:
@@ -190,6 +191,53 @@ async def _delete_rows(ids: list[str], table: str) -> bool:
         params={"id": f"in.({','.join(map(str, ids))})"},
     )
     return r is not None
+
+
+async def stored_rows(prefix: str) -> dict[str, dict[str, str]] | None:
+    """{path: {chunk_hash: row id}} in the search table under prefix ("" = everything).
+
+    None when any page could not be read: a partial list would look like missing rows.
+    """
+    stored: dict[str, dict[str, str]] = {}
+    last = None
+    while True:
+        params = {"select": "id,path,chunk_hash", "order": "id", "limit": str(_PAGE)}
+        if prefix:
+            params["path"] = f"like.{prefix}*"
+        if last:
+            params["id"] = f"gt.{last}"
+        r = await _table_request("supabase_path_hashes", "GET", config.SUPABASE_VECTOR_TABLE, params=params)
+        if r is None:
+            return None
+        rows = r.json()
+        for row in rows:
+            # LIKE reads "_" as a wildcard, and the prefix also matches sibling names.
+            if not prefix or row["path"] == prefix or row["path"].startswith(prefix + "/"):
+                stored.setdefault(row["path"], {})[row["chunk_hash"]] = row["id"]
+        if len(rows) < _PAGE:
+            return stored
+        last = rows[-1]["id"]
+
+
+async def retire_rows(ids: list[str]) -> bool:
+    """Move rows from the search table to the archive. Nothing is deleted unless its copy was saved."""
+    for start in range(0, len(ids), _RETIRE_BATCH):
+        batch = ids[start:start + _RETIRE_BATCH]
+        found = await _table_request(
+            "supabase_retire", "GET", config.SUPABASE_VECTOR_TABLE,
+            params={"id": f"in.({','.join(batch)})", "select": "path,chunk,chunk_hash,embedding,metadata,created_at"},
+        )
+        if found is None:
+            return False
+        rows = found.json()
+        if rows and await _table_request(
+            "supabase_retire", "POST", config.SUPABASE_ARCHIVE_TABLE,
+            prefer="resolution=ignore-duplicates,return=minimal", params={"on_conflict": "chunk_hash"}, json=rows,
+        ) is None:
+            return False
+        if not await _delete_rows(batch, config.SUPABASE_VECTOR_TABLE):
+            return False
+    return True
 
 
 async def index_chunks(
@@ -401,6 +449,26 @@ async def _storage(client: httpx.AsyncClient) -> dict[str, Any]:
         log.debug("supabase storage sizes unavailable status=%d", response.status_code)
         return {}
     return response.json() or {}
+
+
+async def search_table_size() -> dict[str, int] | None:
+    """Rows and bytes of the search table, and bytes of the whole database. None when not known."""
+    client = get_client()
+    if client is None:
+        return None
+    try:
+        storage = await _storage(client)
+        table = (storage.get("tables") or {}).get(config.SUPABASE_VECTOR_TABLE)
+        if not table or storage.get("database_bytes") is None:
+            return None
+        return {
+            "rows": await count_rows(client, config.SUPABASE_VECTOR_TABLE),
+            "bytes": table["data_bytes"] + table["index_bytes"],
+            "database_bytes": storage["database_bytes"],
+        }
+    except Exception as exc:
+        log.warning("supabase search_table_size failed: %s", exc)
+        return None
 
 
 async def database_stats() -> dict[str, Any] | None:

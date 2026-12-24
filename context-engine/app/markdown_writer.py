@@ -482,21 +482,27 @@ _Generated: {ts()} — Model: {inference.settings.agent_model}_
     return write(f"agent-{slug}.md", content)
 
 
-def write_index_report(paths: list[str], indexed: int, skipped: int, errors: int) -> str:
+def write_index_report(paths: list[str], result: dict) -> str:
+    state = "Refused" if result.get("refused") else "Preview only" if result.get("dry_run") else "Done"
     content = f"""# Index Report
 _Generated: {ts()}_
 
-## Paths Indexed
+## Paths
 {_list(paths)}
 
-## Results
-- Indexed: {indexed} chunks
-- Skipped (already up to date): {skipped}
-- Errors: {errors}
+## Results: {state}
+{result.get("reason") or ""}
+- Files covered: {result.get("files", 0)}, changed: {result.get("files_changed", 0)}
+- Chunks stored: {result.get("indexed", 0)}, already up to date: {result.get("skipped", 0)}
+- Errors: {result.get("errors", 0)}
 
-## Notes
-- Embeddings stored in Supabase table: `{config.SUPABASE_VECTOR_TABLE}`
-- Search via `/vector-search` or `/context` with focus terms
-- Re-index after significant code changes with `force: true`
+## Deleted files moved to the archive
+{_list(result.get("removed_files") or [])}
+
+## Files not covered in full
+{_list([*(result.get("unreadable_files") or []), *(f"{name} (only the start was indexed)" for name in result.get("cut_short_files") or [])])}
+
+## Paths that do not exist
+{_list(result.get("missing_paths") or [])}
 """
     return write("index-report.md", content)
