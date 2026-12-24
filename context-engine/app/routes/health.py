@@ -161,16 +161,21 @@ async def health():
     Full health status. Always returns HTTP 200 — check 'status' field.
     Use /healthcheck for monitoring (returns 503 when critical services are down).
     """
+    started        = time.monotonic()
     models         = await inference.list_models()
+    ollama_ms      = round((time.monotonic() - started) * 1000, 1)
     embed_models   = await inference.list_embedding_models()
     model_ok       = any(inference.settings.fast_model in m for m in models)
     reason_ok      = any(inference.settings.reasoning_model in m for m in models)
     arch_ok        = any(inference.settings.agent_model in m for m in models)
     agent_ok       = any(inference.settings.agent_model in m for m in models)
     embed_ok       = any(inference.settings.embedding_model in m for m in embed_models)
+    started        = time.monotonic()
     supabase_ok    = await supabase_vector.is_supabase_reachable()
+    supabase_ms    = round((time.monotonic() - started) * 1000, 1)
     vector_ok      = await supabase_vector.is_available()
     vector_rows    = await supabase_vector.vector_row_count()
+    database       = await supabase_vector.database_stats() if vector_ok else None
     repo_mounted   = config.REPO_ROOT.exists() and config.REPO_ROOT.is_dir()
     artifact_ok    = _artifact_store_writable()
     embedding_probe, probe_vector = await _embedding_probe()
@@ -212,6 +217,7 @@ async def health():
         "vector_row_count":       vector_rows,
         "supabase_url":           config.SUPABASE_URL or "not configured",
         "vector_table":           config.SUPABASE_VECTOR_TABLE,
+        "database":               database,
         "repo_mounted":           repo_mounted,
         "repo_root":              str(config.REPO_ROOT),
         "output_dir":             str(config.OUTPUT_DIR),
@@ -221,6 +227,7 @@ async def health():
                 "ok": model_ok,
                 "model": inference.settings.fast_model,
                 "available": model_ok,
+                "round_trip": {"latency_ms": ollama_ms},
             },
             "ollama_reasoning": {
                 "ok": reason_ok,
@@ -236,6 +243,7 @@ async def health():
             "supabase": {
                 "ok": supabase_ok,
                 "reachable": supabase_ok,
+                "round_trip": {"latency_ms": supabase_ms},
             },
             "vector_store": {
                 "ok": vector_ok and vector_probe["ok"],

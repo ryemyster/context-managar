@@ -117,7 +117,7 @@ native tool-call fallback.
 | GET | `/setup` | Agent usage and integration playbook |
 | GET/POST | `/log-level` | Read or change the process log level |
 
-A separate stats dashboard runs at `http://localhost:9333` (`scripts/install-stats.sh`) and charts health, latency, indexing, usage, agent-run impact, and storage over time. See [Operations](docs/OPERATIONS.md#stats-dashboard).
+A separate stats dashboard runs at `http://localhost:9333` (`scripts/install-stats.sh`) with tabs for tokens saved, requests, answer quality, speed, and system health. See [Operations](docs/OPERATIONS.md#stats-dashboard).
 
 ### Agent delegation (async/poll pattern)
 
@@ -141,6 +141,7 @@ A separate stats dashboard runs at `http://localhost:9333` (`scripts/install-sta
 | POST | `/summarize` | fast | Summarize a single file |
 | POST | `/routes` | fast | Extract Next.js / FastAPI route references |
 | POST | `/dependencies` | none | Map import references (deterministic) |
+| POST | `/agents/run/close` | — | Keep, forget or mark wrong finished agent runs, by run id |
 | POST | `/diff-summary` | reasoning | Risk-annotated diff review, in parts of 8,000 characters; `not_reviewed` lists anything left out, `document_check` lists names in changed documents that no code file has |
 
 ### Vector store

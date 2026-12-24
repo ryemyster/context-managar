@@ -4,7 +4,7 @@ models.py — Pydantic request/response models for all endpoints.
 
 from pathlib import Path
 from typing import Literal, Optional
-from pydantic import BaseModel, field_validator
+from pydantic import BaseModel, Field, field_validator
 from . import config
 
 
@@ -154,6 +154,26 @@ class IndexRequest(BaseModel):
 
 
 NoteScope = Literal["repo", "project", "session", "global"]
+
+
+class RunVerdict(BaseModel):
+    run_id: str = Field(pattern=r"^agents-run-[0-9a-f]{16}$")
+    verdict: Literal["keep", "done", "wrong"]
+    note: str = Field(default="", max_length=500)
+
+
+class CloseRunsRequest(BaseModel):
+    runs: list[RunVerdict] = Field(min_length=1, max_length=50)
+
+
+class ClosedRun(BaseModel):
+    run_id: str
+    verdict: str
+    result: Literal["kept", "forgotten", "not_saved", "still_running", "not_found", "database_unavailable"]
+
+
+class CloseRunsResponse(BaseModel):
+    closed: list[ClosedRun]
 
 
 class StoreContextNoteRequest(BaseModel):

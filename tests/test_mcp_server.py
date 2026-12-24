@@ -56,6 +56,7 @@ async def test_tools_list_has_primary_tools_first_and_advanced_tools_last():
         "dependency_analysis",
         "vector_search",
         "store_context_note",
+        "close_runs",
         "route_analysis",
         "draft_file",
         "scaffold_files",
@@ -182,6 +183,7 @@ async def test_audit_issue_starts_and_polls_auditor():
         ("dependency_analysis", "/dependencies"),
         ("vector_search", "/vector-search"),
         ("store_context_note", "/store-context-note"),
+        ("close_runs", "/agents/run/close"),
         ("route_analysis", "/routes"),
         ("scaffold_files", "/scaffold"),
     ],
@@ -553,3 +555,11 @@ async def test_ping_notification_and_unknown_method():
     assert ping["result"] == {}
     assert notification is None
     assert unknown["error"]["code"] == -32601
+
+
+def test_close_runs_is_marked_destructive_and_takes_exact_ids():
+    tool = next(tool for tool in mcp.TOOLS if tool["name"] == "close_runs")
+    assert tool["annotations"]["destructiveHint"] is True and tool["annotations"]["readOnlyHint"] is False
+    item = tool["inputSchema"]["properties"]["runs"]["items"]
+    assert item["properties"]["run_id"]["pattern"] == "^agents-run-[0-9a-f]{16}$"
+    assert "close_runs" in mcp.DELEGATION_RULE

@@ -156,3 +156,27 @@ def test_startup_banner_reports_effective_timeouts(monkeypatch):
     assert "request_timeout=360s" in banner
     assert "run_timeout=1320s" in banner
     assert "poll_interval=3s" in banner
+
+
+@pytest.mark.parametrize("agent, expected", [
+    ("claude-code/2.1.358 (cli)", "claude-code"),
+    ("Codex CLI/0.50", "Codex CLI"),
+    ("", ""),
+    ("<script>", ""),
+])
+def test_client_name_comes_from_the_user_agent(agent, expected):
+    from types import SimpleNamespace
+
+    ctx = SimpleNamespace(request=SimpleNamespace(headers={"user-agent": agent}))
+    assert mcp_http._client_name(ctx) == expected
+    assert mcp_http._client_name(SimpleNamespace(request=None)) == ""
+
+
+def test_engine_requests_say_they_came_through_mcp():
+    assert mcp_server._headers()["X-Context-Source"] == "mcp"
+    assert "X-Context-Client" not in mcp_server._headers()
+    token = mcp_server.client_name.set("claude-code")
+    try:
+        assert mcp_server._headers()["X-Context-Client"] == "claude-code"
+    finally:
+        mcp_server.client_name.reset(token)

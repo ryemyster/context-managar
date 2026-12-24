@@ -41,6 +41,7 @@ async def test_health_reports_round_trip_dependency_checks(monkeypatch):
             monkeypatch.setattr(health_routes.supabase_vector, "is_supabase_reachable", AsyncMock(return_value=True))
             monkeypatch.setattr(health_routes.supabase_vector, "is_available", AsyncMock(return_value=True))
             monkeypatch.setattr(health_routes.supabase_vector, "vector_row_count", AsyncMock(return_value=42))
+            monkeypatch.setattr(health_routes.supabase_vector, "database_stats", AsyncMock(return_value={"projects": []}))
             monkeypatch.setattr(health_routes.supabase_vector, "search", AsyncMock(return_value=[{"path": "a"}]))
 
             body = await health_routes.health()
@@ -51,6 +52,7 @@ async def test_health_reports_round_trip_dependency_checks(monkeypatch):
     assert body["checks"]["ollama_embedding"]["round_trip"]["ok"] is True
     assert body["checks"]["vector_store"]["round_trip"]["ok"] is True
     assert body["checks"]["vector_store"]["row_count"] == 42
+    assert body["database"] == {"projects": []}
     assert body["checks"]["artifact_store"]["writable"] is True
 
 

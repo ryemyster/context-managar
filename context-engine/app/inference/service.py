@@ -9,7 +9,7 @@ from contextlib import asynccontextmanager
 
 import httpx
 
-from .. import config as app_config
+from .. import config as app_config, request_log
 from ..logger import log
 from ..metrics import metrics
 from .config import InferenceConfig, load_inference_config
@@ -87,6 +87,9 @@ class InferenceService:
         queued = time.monotonic()
         async with self._generation_slots:
             waited = time.monotonic() - queued
+            entry = request_log.current()
+            if entry:
+                entry.queue_ms += waited * 1000
             if waited >= 1:
                 log.info("inference %s waited %.1fs for a generation slot", role, waited)
             yield
@@ -381,6 +384,7 @@ class InferenceService:
         model: str | None = None,
         timeout: float | None = None,
     ) -> dict:
+        request_log.set_step("Choose the next step")
         return await self._chat_fitting(
             lambda budget: _fit_native_messages(messages, budget),
             model=model or self.settings.selection_model,
@@ -432,6 +436,7 @@ class InferenceService:
 
         schema = _selection_schema(compact_tools, allow_finish=has_evidence)
         request_timeout = timeout or app_config.OLLAMA_AGENT_SELECT_TIMEOUT
+        request_log.set_step("Choose the next step")
         message = await self._chat_fitting(
             build,
             model=model or self.settings.selection_model,
@@ -519,6 +524,7 @@ class InferenceService:
             ],
             "additionalProperties": False,
         }
+        request_log.set_step("Check the answer")
         message = await self.chat(
             _agent_step(prompt, ""),
             model=model or self.settings.verification_model,
@@ -571,6 +577,7 @@ class InferenceService:
         def build(budget: int) -> list[dict]:
             return _agent_step(agent_prefix(messages, tools or [], budget), instruction)
 
+        request_log.set_step("Write the answer")
         message = await self._chat_fitting(
             build,
             model=model or self.settings.fast_model,

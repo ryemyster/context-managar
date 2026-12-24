@@ -6,7 +6,7 @@ import time
 import asyncio
 from pathlib import Path
 from fastapi import APIRouter, HTTPException, Body
-from .. import artifact_store, config, supabase_vector
+from .. import artifact_store, config, request_log, supabase_vector
 from .. import markdown_writer as mw
 from ..context_builder import build_context
 from ..dependency_mapper import map_dependencies
@@ -378,6 +378,7 @@ File: {req.file}
 Respond with exactly this structure:
 {{"purpose":"one sentence: what this file does","dependencies":["dep1","dep2"],"risks":["risk1"],"architectural_notes":["note1"]}}"""
 
+    request_log.add_source(min(len(content), config.MAX_TOTAL_CHARS))
     raw    = await inference.generate(prompt, response_schema=_SUMMARY_SCHEMA)
     parsed = inference.parse_json_response(raw)
 
@@ -541,7 +542,7 @@ async def diff_summary(req: DiffRequest):
         log.debug("POST /diff-summary done files=%d model_ms=%d total_ms=%d written=%s",
                   len(result["files_touched"]), result["timing_ms"]["model"], timing["total"], written)
 
-    asyncio.create_task(supabase_vector.store_artifact(written))
+    # Not saved to the database: a review is about one moment of one diff, and the report is on disk.
     return {
         "summary":              result["summary"],
         "risks":                result["risks"],

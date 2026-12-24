@@ -86,8 +86,8 @@ def test_sink_prunes_rows_past_retention(db_path, monkeypatch):
     monkeypatch.setattr(config, "METRICS_RETENTION_DAYS", 1)
     sink = MetricsSink()
     sink.enable(True)
-    sink._put("sample", (time.time() - 3 * 86400, "request", "GET /old", 1.0, "success", 200, None))
-    sink._put("sample", (time.time(), "request", "GET /new", 1.0, "success", 200, None))
+    sink._put("sample", (time.time() - 3 * 86400, "request", "GET /old", 1.0, "success", 200, None, None, None, None, None))
+    sink._put("sample", (time.time(), "request", "GET /new", 1.0, "success", 200, None, None, None, None, None))
     sink.flush()
 
     conn = connect(db_path, readonly=True)

@@ -2,30 +2,38 @@
 stats_collector.py — read-side aggregation for the stats dashboard (:9333).
 
 Two sources:
-  * metrics.sqlite3 (metrics_sink.py) — latency samples and health checks,
-    persisted from the moment metric persistence shipped.
-  * the artifact store (events.jsonl + records/) — usage, agent-run outcomes,
-    and impact, available back to the first recorded event.
+  * metrics.sqlite3 (metrics_sink.py) — one row per request (request_log.py),
+    model and vector samples, and health checks.
+  * the artifact store (events.jsonl + records/) — agent runs from before the
+    request log existed. Values that were never recorded stay None; they are not
+    estimated afterwards.
 
 Everything here is read-only and safe to call repeatedly: the event log is
-parsed incrementally and records are cached by (path, mtime).
+parsed incrementally and records are cached by (path, mtime). The HTTP server
+only calls overview(), series() and recent_requests(), so another store can
+replace SQLite behind those three.
 """
 
 from __future__ import annotations
 
 import json
+import re
 import shutil
 import sqlite3
 import time
 from collections import Counter, defaultdict
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any
 
 from . import config
 from .metrics import _percentile
+from .metrics_sink import REQUEST_COLUMNS
+from .tool_registry import ALL_TOOLS, DEFAULT_AGENT_TOOLS
+from .request_log import TOOL_BY_PATH, agent_outcome, describe, label, request_repos
 
 STUCK_RUN_AFTER_S = 3600
+STUCK_RUN_FORGET_S = 7 * 86400   # a run that never ended is old news after a week
 RANGES_S: dict[str, float | None] = {
     "24h": 86400,
     "7d": 7 * 86400,
@@ -33,16 +41,19 @@ RANGES_S: dict[str, float | None] = {
     "90d": 90 * 86400,
     "all": None,
 }
-OUTCOME_ORDER = ["verified", "unverified", "partial", "failed", "running"]
-LATENCY_KINDS = ("request", "mcp_tool", "inference", "vector", "agent_run")
+OUTCOMES = ("verified", "completed", "rejected", "incomplete", "failed")
+CHARS_PER_TOKEN = 4   # rough average for English and code; used only for the savings estimate
+COLD_LOAD_MS = 1000
+DB_WARN_AT, DB_CRITICAL_AT, DB_WARN_DAYS = 0.8, 0.95, 30
+AGENT_TOOL = "investigate_codebase"
+SCRIPT_TOOLS = ("compare_names", "find_name")   # direct_answers.py
+AGENT_MODEL_STEPS = ("Choose the next step", "Write the answer", "Check the answer")   # set in inference/service.py
 # The first two were replaced by the batched operations; kept so history still charts.
-SYNC_VECTOR_OPS = (
+INDEXING_OPS = (
     "supabase_upsert_chunk", "supabase_already_indexed",
     "supabase_upsert_batch", "supabase_path_hashes", "supabase_delete_stale", "supabase_search",
 )
-# Health polling (including this dashboard's own poller) would otherwise
-# dominate the REST latency trend and the slow-request count.
-MONITORING_REQUEST_KEYS = frozenset({"GET /healthcheck", "GET /health", "GET /stats", "GET /debug"})
+_AGENT_RECORD_TOOLS = {"agents/run": AGENT_TOOL, "agents/issue-auditor": "audit_issue"}
 
 
 # ── shared artifact-store summaries (also served by REST /stats and /health) ──
@@ -142,52 +153,50 @@ def bucket_size_s(range_key: str) -> int:
     return 3600 if range_key == "24h" else 86400
 
 
-def bucket_start(ts: float, size_s: int) -> int:
-    return int(ts // size_s * size_s)
+def bucket_start(ts: float, size_s: int, offset_s: int = 0) -> int:
+    """Start of the hour or day holding ts, for a viewer offset_s ahead of UTC."""
+    return int((ts + offset_s) // size_s * size_s - offset_s)
 
 
-def _bucket_keys(start: float, end: float, size_s: int) -> list[int]:
-    first = bucket_start(start, size_s)
-    return list(range(first, bucket_start(end, size_s) + size_s, size_s))
+def _bucket_keys(start: float, end: float, size_s: int, offset_s: int = 0) -> list[int]:
+    first = bucket_start(start, size_s, offset_s)
+    return list(range(first, bucket_start(end, size_s, offset_s) + size_s, size_s))
 
 
-def _repo_prefix(path: Any) -> str | None:
-    if not isinstance(path, str):
+def _useful(row: dict[str, Any]) -> bool:
+    return row.get("outcome") in {"verified", "completed"} and row.get("verdict") != "wrong"
+
+
+def saved_tokens(row: dict[str, Any]) -> int | None:
+    """Estimated tokens the calling agent did not have to read, for one request.
+
+    (repository text read for the caller - text returned to it) / 4 characters.
+
+    - An answer that was rejected, incomplete, failed or called wrong by its caller saved nothing: the caller
+      still has the question, so what it was sent counts as a cost.
+    - None means no saving is claimed: the tool did what the caller's own search
+      would have done, the caller supplied the text (a diff), or the request is
+      older than the request log.
+    The text is counted once. An agent resends what it read on every step, so its
+    real bill would usually be higher.
+    """
+    source, returned = row.get("source_chars"), row.get("returned_chars")
+    if source is None or returned is None:
         return None
-    parts = [p for p in path.strip().strip("/").split("/") if p]
-    if len(parts) < 2 or parts[0] in {".", ".."}:
-        return None
-    return f"{parts[0]}/{parts[1]}"
+    return round(((source if _useful(row) else 0) - returned) / CHARS_PER_TOKEN)
 
 
-def _request_repos(request: dict[str, Any]) -> set[str]:
-    repos: set[str] = set()
-    for key in ("repo", "path", "file"):
-        if (repo := _repo_prefix(request.get(key))):
-            repos.add(repo)
-    for key in ("paths", "required_paths", "context_files"):
-        values = request.get(key)
-        if isinstance(values, list):
-            for value in values:
-                if (repo := _repo_prefix(value)):
-                    repos.add(repo)
-    return repos
+def _rate(part: int, whole: int) -> float | None:
+    return round(part / whole, 4) if whole else None
 
 
-def _latency_summary(values: list[float], outcomes: Iterable[str]) -> dict[str, Any]:
-    counts = Counter(outcomes)
-    total = len(values)
-    errors = total - counts.get("success", 0)
-    return {
-        "count": total,
-        "error_count": errors,
-        "error_rate": round(errors / total, 4) if total else 0.0,
-        "timeout_count": counts.get("timeout", 0),
-        "p50_ms": _percentile(values, 0.50),
-        "p95_ms": _percentile(values, 0.95),
-        "p99_ms": _percentile(values, 0.99),
-        "max_ms": round(max(values), 2) if values else 0.0,
-    }
+def _median(values: list[float]) -> float | None:
+    return _percentile(values, 0.50) if values else None
+
+
+def _sum_known(rows: list[dict[str, Any]], key: str) -> int | None:
+    values = [row[key] for row in rows if row.get(key) is not None]
+    return sum(values) if values else None
 
 
 def _dir_bytes(path: Path) -> int:
@@ -289,52 +298,26 @@ class ArtifactIndex:
     def _summarize_record(record: dict[str, Any], path: Path) -> dict[str, Any]:
         request = record.get("request") if isinstance(record.get("request"), dict) else {}
         response = record.get("response") if isinstance(record.get("response"), dict) else {}
-        tool = str(record.get("tool") or "unknown")
-        summary: dict[str, Any] = {
+        repos = request_repos(request)
+        return {
             "event_id": record.get("event_id") or path.stem,
-            "tool": tool,
+            "tool": str(record.get("tool") or "unknown"),
             "status": str(record.get("status") or ""),
+            "stopped_reason": response.get("stopped_reason"),
             "ts": parse_ts(record.get("timestamp")),
-            "repos": sorted(_request_repos(request)),
+            "task": label(describe(request)),
+            "repo": repos[0] if repos else None,
             "bytes": _file_bytes(path) or 0,
+            # (tool, succeeded) for each call; a result in brackets is an error or an empty search.
+            "calls": [
+                (str(call.get("name")), not str(call.get("result", "")).startswith("["))
+                for call in response.get("tool_calls_made") or [] if isinstance(call, dict)
+            ],
+            "memory_used": response.get("memory_context_used"),
         }
-        if tool in {"agents/run", "agents/issue-auditor"}:
-            verification = response.get("verification") if isinstance(response.get("verification"), dict) else {}
-            coverage = response.get("evidence_coverage") if isinstance(response.get("evidence_coverage"), dict) else {}
-            summary.update({
-                "work_status": response.get("status"),
-                "stopped_reason": response.get("stopped_reason"),
-                "verification_passed": verification.get("passed"),
-                "evidence_complete": coverage.get("complete"),
-                "memory_used": bool(response.get("memory_context_used")),
-                "iterations": response.get("iterations"),
-            })
-        if tool.startswith("mcp/"):
-            # MCP writes a record only when it returns a summary reference
-            # instead of the full payload, so this is payload kept out of the
-            # caller's context window.
-            summary["offloaded_bytes"] = len(json.dumps(response, sort_keys=True, default=str))
-        if tool == "context_note":
-            summary["note_repo"] = str(request.get("repo") or "unknown")
-        return summary
 
     def records(self) -> list[dict[str, Any]]:
         return [summary for _, summary in self._records.values()]
-
-
-def classify_run(summary: dict[str, Any]) -> str:
-    if summary.get("verification_passed") is True:
-        return "verified"
-    status = str(summary.get("work_status") or summary.get("status") or "")
-    if status == "verified":
-        return "verified"
-    if status == "running":
-        return "running"
-    if status in {"partial", "max_iterations", "blocked"}:
-        return "partial"
-    if status == "complete":
-        return "unverified"
-    return "failed"
 
 
 # ── collector ─────────────────────────────────────────────────────────────────
@@ -422,169 +405,412 @@ class StatsCollector:
             }
         return result
 
-    # Latency ------------------------------------------------------------------
-    def latency(self, start: float | None, end: float, size_s: int) -> dict[str, Any]:
-        rows = self._query(
-            "SELECT ts, kind, key, duration_ms, outcome FROM samples "
-            "WHERE ts >= ? AND duration_ms IS NOT NULL ORDER BY ts",
-            (start or 0,),
-        )
-        by_key: dict[tuple[str, str], tuple[list[float], list[str]]] = defaultdict(lambda: ([], []))
-        trend: dict[str, dict[int, list[float]]] = {"mcp_tool": defaultdict(list), "request": defaultdict(list)}
-        slow = 0
+    # Requests -----------------------------------------------------------------
+    def log_start(self) -> float | None:
+        """When the request log began; older requests are rebuilt from saved records."""
+        rows = self._query("SELECT MIN(ts) AS ts FROM requests")
+        return rows[0]["ts"] if rows else None
+
+    def requests(self, start: float | None, end: float) -> list[dict[str, Any]]:
+        rows = [dict(row) for row in self._query(
+            "SELECT * FROM requests WHERE ts >= ? AND ts <= ?", (start or 0, end))]
+        log_start = self.log_start()
+        rows += self._older_requests(start or 0, end if log_start is None else min(end, log_start))
+        verdicts = {row["id"]: row for row in self._query("SELECT * FROM verdicts")}
         for row in rows:
-            values, outcomes = by_key[(row["kind"], row["key"])]
-            values.append(row["duration_ms"])
-            outcomes.append(row["outcome"] or "")
-            if row["kind"] == "request" and row["key"] in MONITORING_REQUEST_KEYS:
-                continue
-            if row["kind"] in trend:
-                trend[row["kind"]][bucket_start(row["ts"], size_s)].append(row["duration_ms"])
-            if row["kind"] == "request" and row["duration_ms"] > config.SLOW_REQUEST_MS:
-                slow += 1
+            row["verdict"] = verdicts[row["id"]]["verdict"] if row["id"] in verdicts else None
+            row["saved_tokens"] = saved_tokens(row)
+        return sorted(rows, key=lambda row: row["ts"])
 
-        series: dict[str, list[dict[str, Any]]] = {kind: [] for kind in LATENCY_KINDS}
-        for (kind, key), (values, outcomes) in by_key.items():
-            if kind in series:
-                monitoring = kind == "request" and key in MONITORING_REQUEST_KEYS
-                series[kind].append({"key": key, "monitoring": monitoring, **_latency_summary(values, outcomes)})
-        for entries in series.values():
-            entries.sort(key=lambda entry: (entry["monitoring"], -entry["count"]))
-
-        first = rows[0]["ts"] if rows else end
-        buckets = _bucket_keys(start if start is not None else first, end, size_s)
-        trend_out = {
-            kind: [
-                {
-                    "t": bucket,
-                    "p50_ms": _percentile(points.get(bucket, []), 0.50) if points.get(bucket) else None,
-                    "p95_ms": _percentile(points.get(bucket, []), 0.95) if points.get(bucket) else None,
-                    "count": len(points.get(bucket, [])),
-                }
-                for bucket in buckets
-            ]
-            for kind, points in trend.items()
-        }
-        return {"series": series, "trend": trend_out, "slow_request_count": slow, "slow_request_ms": config.SLOW_REQUEST_MS}
-
-    # Artifact-derived ---------------------------------------------------------
-    def _runs(self) -> list[dict[str, Any]]:
-        return [r for r in self.index.records() if r["tool"] in {"agents/run", "agents/issue-auditor"}]
-
-    def run_durations(self, start: float | None, end: float, size_s: int) -> dict[str, Any]:
-        per_bucket: dict[int, list[float]] = defaultdict(list)
-        all_values: list[float] = []
-        for event_id, first in self.index.first_seen.items():
-            last = self.index.last_seen.get(event_id)
-            if not last or first["tool"] != "agents/run" or first["status"] != "running":
-                continue
-            if last["status"] == "running" or last["ts"] < first["ts"]:
-                continue
-            if start is not None and first["ts"] < start:
-                continue
-            duration_ms = (last["ts"] - first["ts"]) * 1000
-            per_bucket[bucket_start(first["ts"], size_s)].append(duration_ms)
-            all_values.append(duration_ms)
-        buckets = _bucket_keys(start if start is not None else min(per_bucket or [end]), end, size_s)
-        return {
-            "summary": _latency_summary(all_values, ["success"] * len(all_values)),
-            "trend": [
-                {
-                    "t": bucket,
-                    "p50_ms": _percentile(per_bucket[bucket], 0.50) if per_bucket.get(bucket) else None,
-                    "p95_ms": _percentile(per_bucket[bucket], 0.95) if per_bucket.get(bucket) else None,
-                    "count": len(per_bucket.get(bucket, [])),
-                }
-                for bucket in buckets
-            ],
-        }
-
-    def usage(self, start: float | None, end: float, size_s: int) -> dict[str, Any]:
-        per_bucket: dict[int, Counter] = defaultdict(Counter)
-        totals: Counter = Counter()
-        hours: Counter = Counter()
-        first_ts = end
-        for row in self.index.first_seen.values():
-            if start is not None and row["ts"] < start:
-                continue
-            first_ts = min(first_ts, row["ts"])
-            per_bucket[bucket_start(row["ts"], size_s)][row["tool"]] += 1
-            totals[row["tool"]] += 1
-            hours[datetime.fromtimestamp(row["ts"]).hour] += 1
-        repos: Counter = Counter()
+    def _older_requests(self, start: float, end: float) -> list[dict[str, Any]]:
+        """Requests from before the log: agent runs from their records, other tools from timings."""
+        blank = dict.fromkeys(REQUEST_COLUMNS)
+        rows = []
         for record in self.index.records():
-            ts = record.get("ts")
-            if ts is None or (start is not None and ts < start):
+            tool = _AGENT_RECORD_TOOLS.get(record["tool"])
+            if tool is None:
                 continue
-            for repo in record["repos"]:
-                repos[repo] += 1
-        buckets = _bucket_keys(start if start is not None else first_ts, end, size_s)
+            first = self.index.first_seen.get(record["event_id"])
+            last = self.index.last_seen.get(record["event_id"])
+            ts = first["ts"] if first else record["ts"]
+            outcome = agent_outcome(record["status"], record["stopped_reason"])
+            if ts is None or not start <= ts < end or outcome == "running":
+                continue
+            by_script = any(name in SCRIPT_TOOLS for name, _ in record["calls"])
+            rows.append({**blank, "id": record["event_id"], "ts": ts, "tool": tool, "task": record["task"],
+                         "repo": record["repo"], "handled_by": "script" if by_script else "agent", "outcome": outcome,
+                         "reason": record["stopped_reason"],
+                         "duration_ms": (last["ts"] - ts) * 1000 if last and last["ts"] > ts else None})
+        keys = {f"POST {path}": tool for path, tool in TOOL_BY_PATH.items()}
+        for row in self._query(
+            "SELECT rowid AS n, ts, key, duration_ms, status_code FROM samples WHERE kind = 'request' "
+            f"AND key IN ({', '.join('?' * len(keys))}) AND ts >= ? AND ts < ?", (*keys, start, end),
+        ):
+            failed = (row["status_code"] or 200) >= 400
+            rows.append({**blank, "id": f"sample-{row['n']}", "ts": row["ts"], "tool": keys[row["key"]],
+                         "outcome": "failed" if failed else "completed",
+                         "reason": f"HTTP {row['status_code']}" if failed else None,
+                         "duration_ms": row["duration_ms"]})
+        return rows
+
+    def recent_requests(self, range_key: str, limit: int = 200, now: float | None = None) -> dict[str, Any]:
+        now = now or time.time()
+        self.index.refresh()
+        rows = self.requests(range_start(range_key, now), now)
+        runs = {record["event_id"]: record for record in self.index.records()}
+        for row in rows[-limit:]:
+            row["steps_used"] = list(dict.fromkeys(step["name"] for step in self._steps(row, runs)))
+        return {"total": len(rows), "requests": [
+            {name: row.get(name) for name in (
+                "id", "ts", "tool", "task", "repo", "client", "source", "handled_by", "outcome", "reason",
+                "duration_ms", "queue_ms", "tokens_in", "tokens_out", "saved_tokens", "steps_used", "verdict")}
+            for row in reversed(rows[-limit:])
+        ]}
+
+    @staticmethod
+    def _steps(row: dict[str, Any], runs: dict[str, dict[str, Any]]) -> list[dict[str, Any]]:
+        """Recorded steps of a request; older agent runs only have their tool calls, without times."""
+        if row.get("steps"):
+            return [step for step in json.loads(row["steps"]) if step["kind"] != "note"]
+        return [{"kind": "tool", "name": name, "ok": ok} for name, ok in runs.get(row["id"], {}).get("calls", [])]
+
+    def agent_view(self, range_key: str, now: float | None = None) -> dict[str, Any]:
+        """The engine as a tree, with what passed through each part, and the most common paths."""
+        now = now or time.time()
+        self.index.refresh()
+        rows = self.requests(range_start(range_key, now), now)
+        runs = {record["event_id"]: record for record in self.index.records()}
+        used: dict[tuple[str, str], list[dict[str, Any]]] = defaultdict(list)
+        requests_using: Counter = Counter()
+        last_used: dict[tuple[str, str], float] = {}
+        flows: dict[tuple, list[dict[str, Any]]] = defaultdict(list)
+        tool_calls = []
+        for row in rows:
+            steps = self._steps(row, runs)
+            for step in steps:
+                name = step["name"].split(":")[0] if step["name"].startswith("Review part") else step["name"]
+                if name.startswith("Review part"):
+                    name = "Review one part"
+                used[(step["kind"], name)].append(step)
+                last_used[(step["kind"], name)] = row["ts"]
+            requests_using.update({(step["kind"], step["name"]) for step in steps})
+            tools = tuple(dict.fromkeys(step["name"] for step in steps if step["kind"] == "tool"))
+            if row["handled_by"] == "agent":
+                tool_calls.append(sum(step["kind"] == "tool" for step in steps))
+            if row["source"] or row["handled_by"]:
+                flows[(row["client"], row["source"], row["tool"], row["handled_by"], tools, row["outcome"])].append(row)
+
+        def step_stats(kind: str, name: str) -> dict[str, Any]:
+            steps = used.get((kind, name), [])
+            timed = [step["ms"] for step in steps if step.get("ms") is not None]
+            return {
+                "kind": kind, "name": name, "calls": len(steps), "failures": sum(step.get("ok") is False for step in steps),
+                "requests": requests_using[(kind, name)], "p50_ms": _median(timed),
+                "p95_ms": _percentile(timed, 0.95) if timed else None, "timed": len(timed),
+                "tokens_in": _sum_known(steps, "tokens_in"), "tokens_out": _sum_known(steps, "tokens_out"),
+                "last_ts": last_used.get((kind, name)),
+            }
+
+        by_agent = [row for row in rows if row["handled_by"] == "agent"]
+        memory = [runs[row["id"]]["memory_used"] for row in by_agent if row["id"] in runs]
+        active = sum(
+            last["status"] == "running" and now - last["ts"] < STUCK_RUN_AFTER_S for last in self.index.last_seen.values())
+        deep = (self.latest_health().get("rest_deep") or {}).get("detail") or {}
         return {
-            "total_calls": sum(totals.values()),
-            "by_tool": dict(totals.most_common()),
-            "series": [{"t": bucket, "counts": dict(per_bucket.get(bucket, {}))} for bucket in buckets],
-            "by_hour_local": [hours.get(hour, 0) for hour in range(24)],
-            "top_repos": [{"repo": repo, "count": count} for repo, count in repos.most_common(10)],
-        }
-
-    def impact(self, start: float | None, end: float, size_s: int) -> dict[str, Any]:
-        runs = [r for r in self._runs() if r.get("ts") is not None and (start is None or r["ts"] >= start)]
-        outcome_counts: Counter = Counter()
-        per_bucket: dict[int, Counter] = defaultdict(Counter)
-        verified = attempted = evidence_complete = evidence_known = memory_used = 0
-        for run in runs:
-            outcome = classify_run(run)
-            outcome_counts[outcome] += 1
-            per_bucket[bucket_start(run["ts"], size_s)][outcome] += 1
-            if run.get("tool") != "agents/run":
-                continue
-            if run.get("verification_passed") is not None:
-                attempted += 1
-                verified += 1 if run["verification_passed"] is True else 0
-            if run.get("evidence_complete") is not None:
-                evidence_known += 1
-                evidence_complete += 1 if run["evidence_complete"] else 0
-            memory_used += 1 if run.get("memory_used") else 0
-        agent_runs = sum(1 for run in runs if run.get("tool") == "agents/run")
-
-        offloaded = 0
-        notes_by_repo: Counter = Counter()
-        notes = 0
-        for record in self.index.records():
-            ts = record.get("ts")
-            if ts is None or (start is not None and ts < start):
-                continue
-            offloaded += record.get("offloaded_bytes", 0)
-            if record["tool"] == "context_note":
-                notes += 1
-                notes_by_repo[record.get("note_repo", "unknown")] += 1
-
-        first_ts = min((run["ts"] for run in runs), default=end)
-        buckets = _bucket_keys(start if start is not None else first_ts, end, size_s)
-        return {
-            "runs_total": len(runs),
-            "outcomes": {key: outcome_counts.get(key, 0) for key in OUTCOME_ORDER},
-            "outcome_series": [
-                {"t": bucket, "counts": {key: per_bucket.get(bucket, Counter()).get(key, 0) for key in OUTCOME_ORDER}}
-                for bucket in buckets
+            "sources": self._group([row for row in rows if row["source"]], "source"),
+            "clients": [
+                {**entry, "source": source}
+                for source in ("mcp", "rest")
+                for entry in self._group([row for row in rows if row["source"] == source], "client")
             ],
-            "verification": {
-                "attempted": attempted,
-                "passed": verified,
-                "pass_rate": round(verified / attempted, 4) if attempted else None,
-                "unavailable": agent_runs - attempted,
+            "handlers": {
+                name: {
+                    **(self._group([row for row in rows if (row["handled_by"] or "older") == name], "handled_by") or [{}])[0],
+                    "tools": self._group([row for row in rows if (row["handled_by"] or "older") == name], "tool"),
+                } for name in ("script", "agent", "model", "search", "older")
             },
-            "evidence_complete_rate": round(evidence_complete / evidence_known, 4) if evidence_known else None,
-            "memory_use_rate": round(memory_used / agent_runs, 4) if agent_runs else None,
-            "context_notes": {"total": notes, "by_repo": dict(notes_by_repo.most_common())},
-            "offloaded_bytes": offloaded,
-            "offloaded_tokens_est": offloaded // 4,
+            "script_tools": [step_stats("tool", name) for name in SCRIPT_TOOLS],
+            "agent_steps": [step_stats("model", name) for name in AGENT_MODEL_STEPS],
+            "agent_tools": [
+                {**step_stats("tool", name), "enabled": name in DEFAULT_AGENT_TOOLS} for name in ALL_TOOLS
+            ],
+            "harness": {
+                "running": min(active, config.AGENT_RUN_CONCURRENCY),
+                "waiting": max(0, active - config.AGENT_RUN_CONCURRENCY),
+                "max_steps": config.AGENT_MAX_ITERATIONS,
+                "max_repair_steps": config.AGENT_MAX_REPAIR_ITERATIONS,
+                "time_limit_s": config.OLLAMA_AGENT_TIMEOUT,
+                "context_tokens": deep.get("context_tokens"),
+                "tool_calls_per_run": round(sum(tool_calls) / len(tool_calls), 1) if tool_calls else None,
+                "memory_rate": _rate(sum(bool(value) for value in memory), len(memory)),
+                "ran_out": sum(row["reason"] in {"max_iterations", "timeout"} for row in by_agent),
+                "outcomes": Counter(row["outcome"] for row in by_agent),
+            },
+            "flows": [
+                {"client": key[0], "source": key[1], "tool": key[2], "handled_by": key[3], "steps": list(key[4]),
+                 "outcome": key[5], "requests": len(members),
+                 "p50_ms": _median([row["duration_ms"] for row in members if row["duration_ms"] is not None])}
+                for key, members in sorted(flows.items(), key=lambda item: -len(item[1]))[:12]
+            ],
         }
+
+    def trace(self, request_id: str) -> dict[str, Any] | None:
+        """Everything saved about one request, or None when there is no such request."""
+        self.index.refresh()
+        logged = self._query("SELECT * FROM requests WHERE id = ?", (request_id,))
+        record = self._run_record(request_id)
+        if logged:
+            row = dict(logged[0])
+        else:
+            older = (row for row in self._older_requests(0, time.time() + 1) if row["id"] == request_id)
+            row = next(older, None)
+            if row is None:
+                return None
+        said = self._query("SELECT verdict, note, client FROM verdicts WHERE id = ?", (request_id,))
+        row["verdict"] = said[0]["verdict"] if said else None
+        row["verdict_by"] = said[0]["client"] if said else None
+        row["verdict_note"] = said[0]["note"] if said and config.METRICS_STORE_TASK_TEXT else None
+        row["saved_tokens"] = saved_tokens(row)
+        steps = json.loads(row.pop("steps", None) or "[]")
+        artifact = row.pop("artifact", None)
+        if not config.METRICS_STORE_TASK_TEXT:
+            return {**row, "steps": [], "text_off": True}
+        response = (record or {}).get("response") or {}
+        verification = response.get("verification") or {}
+        # Runs from before steps were recorded still have their tool calls, without timings.
+        steps = steps or [
+            {"kind": "tool", "name": call.get("name"), "ok": not str(call.get("result", "")).startswith("["),
+             "input": json.dumps(call.get("arguments")), "output": call.get("result")}
+            for call in response.get("tool_calls_made") or []
+        ]
+        question = ((record or {}).get("request") or {}).get("task")
+        return {
+            **row,
+            "task": question or row.get("task"),
+            "answer": response.get("final_answer") or self._report(artifact, row),
+            "check": {
+                "passed": verification.get("passed"),
+                "reason": verification.get("rationale"),
+                "unsupported": verification.get("unsupported_claims") or [],
+            } if verification else None,
+            "warnings": response.get("warnings") or [],
+            "steps": steps,
+        }
+
+    def _run_record(self, request_id: str) -> dict[str, Any] | None:
+        if not re.fullmatch(r"[\w-]{1,120}", request_id):
+            return None
+        try:
+            return json.loads((_records_dir(self.index.root) / f"{request_id}.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+
+    def _report(self, name: str | None, row: dict[str, Any]) -> str | None:
+        """The saved report of a request, unless a later request has replaced the file."""
+        if not name or not re.fullmatch(r"[\w.-]+\.md", name):
+            return None
+        path = self.index.root / name
+        try:
+            replaced = path.stat().st_mtime > row["ts"] + (row["duration_ms"] or 0) / 1000 + 5
+            return None if replaced else path.read_text(encoding="utf-8")[:50_000]
+        except OSError:
+            return None
+
+    @staticmethod
+    def summarize(rows: list[dict[str, Any]]) -> dict[str, Any]:
+        outcomes = Counter(row["outcome"] for row in rows)
+        questions = [row for row in rows if row["tool"] == AGENT_TOOL]
+        logged = [row for row in questions if row["handled_by"] and row["model_calls"] is not None]
+        by_agent = [row for row in questions if row["handled_by"] == "agent"]
+        measured = [row for row in rows if row["saved_tokens"] is not None]
+        timed = [row["duration_ms"] for row in questions if row["duration_ms"] is not None]
+        saved = sum(row["saved_tokens"] for row in measured) if measured else None
+        price = config.STATS_INPUT_PRICE_PER_M
+        return {
+            "requests": len(rows),
+            "outcomes": {name: outcomes.get(name, 0) for name in OUTCOMES},
+            "failed_rate": _rate(outcomes.get("failed", 0), len(rows)),
+            "saved_tokens": saved,
+            "saved_usd": round(saved * price / 1e6, 2) if saved is not None and price > 0 else None,
+            "saved_from": len(measured),
+            "source_tokens": round(sum(row["source_chars"] for row in measured if _useful(row)) / CHARS_PER_TOKEN),
+            "returned_tokens": round(sum(row["returned_chars"] for row in measured) / CHARS_PER_TOKEN),
+            "tokens_in": _sum_known(rows, "tokens_in"),
+            "tokens_out": _sum_known(rows, "tokens_out"),
+            "questions": len(questions),
+            "question_p50_ms": _median(timed),
+            "question_p95_ms": _percentile(timed, 0.95) if timed else None,
+            "agent_answers": len(by_agent),
+            "verified_rate": _rate(sum(row["outcome"] == "verified" for row in by_agent), len(by_agent)),
+            "script_rate": _rate(sum(row["handled_by"] == "script" for row in logged), len(logged)),
+            "script_answers": sum(row["handled_by"] == "script" for row in logged),
+            "logged_questions": len(logged),
+            "closed": {name: sum(row["verdict"] == name for row in rows) for name in ("keep", "done", "wrong")},
+            "verified_but_wrong": sum(row["verdict"] == "wrong" and row["outcome"] == "verified" for row in rows),
+        }
+
+    @staticmethod
+    def _group(rows: list[dict[str, Any]], key: str) -> list[dict[str, Any]]:
+        """Count, speed, failures and savings per value of key, busiest first."""
+        groups: dict[str, list[dict[str, Any]]] = defaultdict(list)
+        for row in rows:
+            groups[row[key] or "unknown"].append(row)
+        result = []
+        for name, members in groups.items():
+            durations = [row["duration_ms"] for row in members if row["duration_ms"] is not None]
+            result.append({
+                "name": name,
+                "requests": len(members),
+                "last_ts": max(row["ts"] for row in members),
+                "problems": sum(row["outcome"] in {"rejected", "incomplete", "failed"} for row in members),
+                "p50_ms": _median(durations),
+                "p95_ms": _percentile(durations, 0.95) if durations else None,
+                "queue_ms": _median([row["queue_ms"] for row in members if row["queue_ms"] is not None]),
+                "saved_tokens": _sum_known(members, "saved_tokens"),
+                "tokens_in": _sum_known(members, "tokens_in"),
+                "tokens_out": _sum_known(members, "tokens_out"),
+            })
+        return sorted(result, key=lambda entry: -entry["requests"])
+
+    @staticmethod
+    def _trend(
+        rows: list[dict[str, Any]], buckets: list[int], size_s: int, offset_s: int,
+    ) -> list[dict[str, Any]]:
+        members: dict[int, list[dict[str, Any]]] = defaultdict(list)
+        for row in rows:
+            members[bucket_start(row["ts"], size_s, offset_s)].append(row)
+        trend = []
+        for bucket in buckets:
+            inside = members.get(bucket, [])
+            outcomes = Counter(row["outcome"] for row in inside)
+            timed = [row["duration_ms"] for row in inside if row["tool"] == AGENT_TOOL and row["duration_ms"] is not None]
+            trend.append({
+                "t": bucket,
+                "outcomes": {name: outcomes.get(name, 0) for name in OUTCOMES},
+                "answers": {
+                    name: sum(row["outcome"] == name for row in inside if row["handled_by"] == "agent") for name in OUTCOMES
+                },
+                "saved_tokens": _sum_known(inside, "saved_tokens"),
+                "tokens_in": _sum_known(inside, "tokens_in"),
+                "tokens_out": _sum_known(inside, "tokens_out"),
+                "p50_ms": _median(timed),
+                "p95_ms": _percentile(timed, 0.95) if timed else None,
+            })
+        return trend
+
+    # Models and indexing --------------------------------------------------------
+    def models(self, start: float | None, end: float) -> list[dict[str, Any]]:
+        groups: dict[str, list[sqlite3.Row]] = defaultdict(list)
+        for row in self._query(
+            "SELECT * FROM samples WHERE kind = 'inference' AND key NOT LIKE 'embed%' AND ts >= ? AND ts <= ?",
+            (start or 0, end),
+        ):
+            groups[row["key"].split(":", 2)[-1]].append(row)
+        result = []
+        for model, rows in groups.items():
+            durations = [row["duration_ms"] for row in rows]
+            # Databases from before the token columns have no such keys until a service adds them.
+            counted = [dict(row) for row in rows if "tokens_out" in row.keys() and row["tokens_out"] is not None]
+            writing_ms = sum(row["output_ms"] or 0 for row in counted)
+            result.append({
+                "model": model,
+                "calls": len(rows),
+                "timeouts": sum(row["outcome"] == "timeout" for row in rows),
+                "errors": sum(row["outcome"] not in {"success", "timeout"} for row in rows),
+                "p50_ms": _median(durations),
+                "p95_ms": _percentile(durations, 0.95),
+                "tokens_in": _sum_known(counted, "tokens_in"),
+                "tokens_out": _sum_known(counted, "tokens_out"),
+                "tokens_per_s": round(sum(row["tokens_out"] for row in counted if row["output_ms"]) / writing_ms * 1000, 1)
+                if writing_ms else None,
+                "cold_loads": sum((row["load_ms"] or 0) > COLD_LOAD_MS for row in counted) if counted else None,
+            })
+        return sorted(result, key=lambda entry: -entry["calls"])
+
+    def indexing(self, start: float | None, end: float) -> list[dict[str, Any]]:
+        groups: dict[str, list[sqlite3.Row]] = defaultdict(list)
+        for row in self._query(
+            "SELECT key, duration_ms, outcome FROM samples WHERE ts >= ? AND ts <= ? AND ("
+            f"(kind = 'vector' AND key IN ({', '.join('?' * len(INDEXING_OPS))})) "
+            "OR (kind = 'inference' AND key LIKE 'embed%'))", (start or 0, end, *INDEXING_OPS),
+        ):
+            groups[row["key"].split(":", 1)[0]].append(row)
+        return [{
+            "key": key,
+            "calls": len(rows),
+            "p50_ms": _median([row["duration_ms"] for row in rows]),
+            "p95_ms": _percentile([row["duration_ms"] for row in rows], 0.95),
+            "failures": sum(row["outcome"] != "success" for row in rows),
+        } for key, rows in sorted(groups.items(), key=lambda item: -len(item[1]))]
+
+    def database(self) -> dict[str, Any] | None:
+        """How full the Supabase database is, how fast it grows, and what purging would free."""
+        detail = (self.latest_health().get("rest_deep") or {}).get("detail") or {}
+        stats = detail.get("database")
+        if not stats:
+            return None
+        used = stats.get("database_bytes")
+        limit = config.SUPABASE_DB_LIMIT_MB * 1024 * 1024
+        growth = None
+        purge: list[dict[str, Any]] = []
+        kept = None
+        # Deleting rows leaves their space inside the table for new ones. A table that was
+        # just purged looks as if its rows were huge, so the leaner table sets the size of a row.
+        sizes = [
+            (table, (table.get("data_bytes") or 0) + (table.get("index_bytes") or 0))
+            for table in (stats["code"], stats["archive"]) if table.get("rows")
+        ]
+        per_row = min((size / table["rows"] for table, size in sizes if size), default=0)
+        reusable = round(sum(size - per_row * table["rows"] for table, size in sizes if table is stats["archive"] and size))
+        for table, size in sizes:
+            if not size:
+                continue
+            if table.get("rows_last_7_days") is not None:
+                growth = (growth or 0) + per_row * table["rows_last_7_days"] / 7
+            if table.get("throwaway"):
+                purge = [{**entry, "bytes": round(per_row * entry["rows"])} for entry in table["throwaway"]]
+                kept = table["rows"] - sum(entry["rows"] for entry in purge)
+                older = sum(entry["older"]["30"] for entry in purge)
+                old_bytes = round(per_row * older)
+        return {
+            "used_bytes": used,
+            "limit_bytes": round(limit) or None,
+            "used_rate": _rate(used, limit) if used is not None and limit else None,
+            "growth_bytes_per_day": round(growth) if growth is not None else None,
+            "reusable_bytes": reusable,
+            "days_left": round(max(0, limit - used + reusable) / growth) if used is not None and limit and growth else None,
+            "throwaway": purge,
+            "throwaway_old_rows": older if purge else None,
+            "throwaway_old_bytes": old_bytes if purge else None,
+            "kept_rows": kept,
+        }
+
+    def database_sizes(self, start: float | None, size_s: int, offset_s: int = 0) -> list[dict[str, Any]]:
+        """Last known size of the whole database in each period."""
+        latest: dict[int, int] = {}
+        for row in self._query(
+            "SELECT ts, json_extract(detail_json, '$.database.database_bytes') AS n FROM health_checks "
+            "WHERE target = 'rest_deep' AND ts >= ? ORDER BY ts", (start or 0,),
+        ):
+            if isinstance(row["n"], int):
+                latest[bucket_start(row["ts"], size_s, offset_s)] = row["n"]
+        return [{"t": bucket, "bytes": size} for bucket, size in latest.items()]
+
+    def vector_rows(self, start: float | None, size_s: int, offset_s: int = 0) -> list[dict[str, Any]]:
+        """Last known row count of the vector table in each period."""
+        latest: dict[int, int] = {}
+        for row in self._query(
+            "SELECT ts, json_extract(detail_json, '$.vector_row_count') AS n FROM health_checks "
+            "WHERE target = 'rest_deep' AND ts >= ? ORDER BY ts", (start or 0,),
+        ):
+            if isinstance(row["n"], int):
+                latest[bucket_start(row["ts"], size_s, offset_s)] = row["n"]
+        return [{"t": bucket, "rows": count} for bucket, count in latest.items()]
 
     def stuck_runs(self, now: float) -> list[dict[str, Any]]:
         stuck = []
         for event_id, last in self.index.last_seen.items():
-            if last["status"] == "running" and now - last["ts"] > STUCK_RUN_AFTER_S:
+            if last["status"] == "running" and STUCK_RUN_AFTER_S < now - last["ts"] < STUCK_RUN_FORGET_S:
                 stuck.append({"event_id": event_id, "tool": last["tool"], "started_at": last["ts"]})
         return sorted(stuck, key=lambda row: row["started_at"], reverse=True)
 
@@ -613,38 +839,15 @@ class StatsCollector:
             for name in ("context-manager.log", "context-engine-mcp.log", "context-engine-stats.log")
         }
         return {
-            "artifacts_dir": str(root),
             "artifacts_total_bytes": total_bytes,
             "artifacts_max_mb": config.ARTIFACTS_MAX_MB,
             **summary,
             "record_bytes_per_day_30d": round(sum(growth.values()) / 30),
             "disk": disk_info,
-            "metrics_db_path": str(db_path),
             "metrics_db_bytes": db_bytes,
             "metrics_since": self.metrics_since(),
             "metrics_dropped": self.metrics_dropped(),
             "log_bytes": logs,
-        }
-
-    def sync(self, start: float | None, latency: dict[str, Any]) -> dict[str, Any]:
-        vector = {entry["key"]: entry for entry in latency["series"]["vector"]}
-        embed = [entry for entry in latency["series"]["inference"] if entry["key"].startswith(("embed:", "embed_batch:"))]
-        rows = self._query(
-            "SELECT ts, detail_json FROM health_checks WHERE target = 'rest_deep' AND ts >= ? ORDER BY ts",
-            (start or 0,),
-        )
-        vector_rows = []
-        for row in rows:
-            try:
-                count = (json.loads(row["detail_json"] or "{}") or {}).get("vector_row_count")
-            except ValueError:
-                count = None
-            if isinstance(count, int):
-                vector_rows.append({"t": row["ts"], "rows": count})
-        return {
-            "indexing": [vector[op] for op in SYNC_VECTOR_OPS if op in vector],
-            "embedding": embed,
-            "vector_rows": vector_rows,
         }
 
     # Public snapshots -----------------------------------------------------------
@@ -658,22 +861,110 @@ class StatsCollector:
             "storage": self.storage(now),
         }
 
-    def series(self, range_key: str, now: float | None = None) -> dict[str, Any]:
+    def series(self, range_key: str, now: float | None = None, offset_s: int = 0) -> dict[str, Any]:
+        """Everything for one period. offset_s is the viewer's distance from UTC, so days are their days."""
         now = now or time.time()
         start = range_start(range_key, now)
         size_s = bucket_size_s(range_key)
         self.index.refresh()
-        latency = self.latency(start, now, size_s)
+        rows = self.requests(start, now)
+        uptime = self.uptime(start)
+        summary = self.summarize(rows)
+        previous = self._previous(start, now)
+        first = start if start is not None else min((row["ts"] for row in rows), default=now)
         return {
             "generated_at": now,
             "range": range_key,
             "bucket_s": size_s,
-            "start": start,
-            "metrics_since": self.metrics_since(),
-            "uptime": self.uptime(start),
-            "latency": latency,
-            "agent_run_duration": self.run_durations(start, now, size_s),
-            "sync": self.sync(start, latency),
-            "usage": self.usage(start, now, size_s),
-            "impact": self.impact(start, now, size_s),
+            "log_start": self.log_start(),
+            "summary": summary,
+            "previous": previous,
+            "trend": self._trend(rows, _bucket_keys(first, now, size_s, offset_s), size_s, offset_s),
+            "tools": self._group(rows, "tool"),
+            "repos": self._group(rows, "repo"),
+            "clients": self._group([row for row in rows if row["source"]], "client"),
+            "stop_reasons": Counter(
+                row["reason"] or "unknown" for row in rows
+                if row["handled_by"] == "agent" and row["outcome"] not in {"verified", "completed"}
+            ).most_common(),
+            "models": self.models(start, now),
+            "indexing": self.indexing(start, now),
+            "vector_rows": self.vector_rows(start, size_s, offset_s),
+            "database": self.database(),
+            "database_sizes": self.database_sizes(start, size_s, offset_s),
+            "uptime": uptime,
+            "attention": self.attention(summary, previous, uptime, now),
         }
+
+    def _previous(self, start: float | None, now: float) -> dict[str, Any] | None:
+        """The period of equal length before this one, or None when it is not fully recorded."""
+        if start is None:
+            return None
+        before = start - (now - start)
+        rows = self.requests(before, start)
+        first_event = min((row["ts"] for row in self.index.first_seen.values()), default=None)
+        if not rows or first_event is None or first_event > before:
+            return None
+        summary = self.summarize(rows)
+        log_start = self.log_start()
+        if log_start is None or log_start > before:
+            for key in ("saved_tokens", "saved_usd", "tokens_in", "tokens_out", "script_rate"):
+                summary[key] = None
+        return summary
+
+    def attention(
+        self, summary: dict[str, Any], previous: dict[str, Any] | None, uptime: dict[str, Any], now: float,
+    ) -> list[dict[str, str]]:
+        """What a person should look at, most serious first. Empty means nothing stands out."""
+        items: list[dict[str, str]] = []
+
+        def add(level: str, title: str, detail: str, tab: str) -> None:
+            items.append({"level": level, "title": title, "detail": detail, "tab": tab})
+
+        names = {"rest": "The REST service", "mcp": "The MCP service"}
+        health = self.latest_health()
+        for target, name in names.items():
+            if target in health and not health[target]["ok"]:
+                add("critical", f"{name} is down", "The last check failed.", "system")
+        deep = health.get("rest_deep")
+        if deep and not deep["ok"] and health.get("rest", {}).get("ok"):
+            broken = [part for part, check in ((deep["detail"] or {}).get("components") or {}).items() if not check["ok"]]
+            add("critical", "A dependency is failing", ", ".join(broken) or "The full health check failed.", "system")
+        for run in self.stuck_runs(now)[:3]:
+            hours = (now - run["started_at"]) / 3600
+            add("warning", "An agent run never finished", f"{run['event_id']}, started {hours:.0f} hours ago.", "requests")
+        rate, answers = summary["verified_rate"], summary["agent_answers"]
+        if rate is not None and answers >= 5 and rate < 0.6:
+            add("warning", f"Only {rate:.0%} of agent answers passed the check",
+                f"{answers} answers in this period. Narrower questions usually do better.", "quality")
+        if (summary["failed_rate"] or 0) >= 0.05 and summary["outcomes"]["failed"] >= 3:
+            add("warning", f"{summary['outcomes']['failed']} requests failed",
+                f"{summary['failed_rate']:.0%} of all requests in this period.", "requests")
+        if previous and summary["questions"] >= 5 and previous["questions"] >= 5:
+            now_ms, before_ms = summary["question_p50_ms"], previous["question_p50_ms"]
+            if now_ms and before_ms and now_ms > 1.5 * before_ms:
+                add("warning", "Answers are slower than before",
+                    f"Typical answer {now_ms / 1000:.0f} s, was {before_ms / 1000:.0f} s.", "speed")
+        if wrong := summary["verified_but_wrong"]:
+            add("warning", f"The check passed {wrong} answer{'s' if wrong > 1 else ''} that turned out wrong",
+                "Reported by the agents that asked.", "quality")
+        for target, name in names.items():
+            outages = len(uptime[target]["incidents"])
+            if outages >= 3:
+                add("warning", f"{name} went down {outages} times", "Restarts count too.", "system")
+        database = self.database() or {}
+        full = database.get("used_rate")
+        if full is not None and full >= DB_WARN_AT:
+            add("critical" if full >= DB_CRITICAL_AT else "warning", f"The database is {full:.0%} full",
+                "Purge old agent runs or raise the plan limit.", "system")
+        elif (database.get("days_left") or DB_WARN_DAYS) < DB_WARN_DAYS:
+            add("warning", f"The database fills up in about {database['days_left']} days",
+                "At the rate of the last week.", "system")
+        limit = config.ARTIFACTS_MAX_MB * 1024 * 1024
+        used = _dir_bytes(self.index.root)
+        if limit and used > 1.1 * limit:
+            add("warning", "Saved results are over their size limit",
+                f"{used / 1048576:.0f} MB of {config.ARTIFACTS_MAX_MB} MB.", "system")
+        if dropped := self.metrics_dropped():
+            add("warning", f"{dropped} metric samples were lost", "The metrics database could not be written.", "system")
+        return sorted(items, key=lambda item: item["level"] != "critical")

@@ -1,0 +1,221 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Context Engine</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="/static/app.css">
+<script src="/static/app.js" defer></script>
+</head>
+<body>
+<div class="wrap" id="app">
+  <header>
+    <div>
+      <h1>Context Engine</h1>
+      <div class="sub" id="subtitle">Loading…</div>
+    </div>
+    <div id="service-status"></div>
+    <div class="spacer"></div>
+    <div class="controls">
+      <div class="seg" role="group" aria-label="Time period" id="ranges"></div>
+      <button class="btn" id="theme" type="button">Dark</button>
+    </div>
+  </header>
+
+  <nav class="tabs" role="tablist" aria-label="Dashboard sections" id="tabs"></nav>
+
+  <main>
+    <section role="tabpanel" id="panel-overview" aria-labelledby="tab-overview">
+      <div class="grid" id="overview-tiles"></div>
+      <div class="grid">
+        <div class="card span-8">
+          <h2>Requests</h2>
+          <p class="desc">Answered means verified or completed. Rejected or incomplete answers still reached the caller, with a warning. Click a bar to see its requests.</p>
+          <div class="chart" id="chart-requests"></div>
+        </div>
+        <div class="card span-4">
+          <h2>Needs attention</h2>
+          <div id="attention"></div>
+        </div>
+        <div class="card span-6">
+          <h2>What it's used for</h2>
+          <p class="desc">Requests by type.</p>
+          <div id="overview-tools"></div>
+        </div>
+        <div class="card span-6">
+          <h2>Which projects</h2>
+          <p class="desc" id="repos-desc"></p>
+          <div id="overview-repos"></div>
+        </div>
+      </div>
+    </section>
+
+    <section role="tabpanel" id="panel-savings" aria-labelledby="tab-savings" hidden>
+      <div class="grid" id="savings-tiles"></div>
+      <div class="grid">
+        <div class="card">
+          <h2>Tokens saved over time</h2>
+          <p class="desc">Estimate. Below zero means the calling agent got more text back than it was spared from reading.</p>
+          <div class="chart" id="chart-saved"></div>
+        </div>
+        <div class="card span-6">
+          <h2>Saved by request type</h2>
+          <p class="desc">Types where no saving is claimed show a dash.</p>
+          <div id="saved-tools"></div>
+        </div>
+        <div class="card span-6">
+          <h2>Work done by the local model</h2>
+          <p class="desc">Tokens counted by the model server, not estimated.</p>
+          <div class="chart" id="chart-local"></div>
+        </div>
+        <div class="card">
+          <h2>How savings are estimated</h2>
+          <ul class="plain">
+            <li>For each request: the repository text the engine read for the caller, minus the text it sent back, at about 4 characters per token.</li>
+            <li>A rejected, incomplete or failed answer saves nothing. What was sent back counts as a cost.</li>
+            <li>Diff reviews, searches and scans claim no saving, because the caller already has the text or could run the same search.</li>
+            <li>It assumes the caller would have read the same text once, and used the answer. The real figure can be higher or lower.</li>
+          </ul>
+        </div>
+      </div>
+    </section>
+
+    <section role="tabpanel" id="panel-requests" aria-labelledby="tab-requests" hidden>
+      <div class="filters">
+        <input type="search" id="request-search" placeholder="Search requests, projects or types" aria-label="Search requests">
+        <select id="request-outcome" aria-label="Result"></select>
+        <select id="request-tool" aria-label="Request type"></select>
+        <button class="btn chip" id="request-chip" type="button" hidden></button>
+        <span class="sub" id="request-count"></span>
+      </div>
+      <div class="card"><div class="table-wrap" id="request-table"></div></div>
+    </section>
+
+    <section role="tabpanel" id="panel-agent" aria-labelledby="tab-agent" hidden>
+      <div class="grid" id="agent-tiles"></div>
+      <div class="grid">
+        <div class="card">
+          <h2>How a request travels</h2>
+          <p class="desc">From the calling agent, through the engine, to the part that answers. The answer goes back the same way. Thicker lines carry more requests. Click a box for its numbers.</p>
+          <div class="tree-wrap"><div class="tree" id="tree"></div></div>
+          <p class="sub" id="tree-note"></p>
+        </div>
+        <div class="card span-6">
+          <h2 id="node-title">Details</h2>
+          <div id="node-detail"></div>
+        </div>
+        <div class="card span-6">
+          <h2>Tools the agent uses most</h2>
+          <p class="desc" id="agent-tools-desc"></p>
+          <div id="agent-tools"></div>
+        </div>
+        <div class="card">
+          <h2>Most common flows</h2>
+          <p class="desc" id="flows-desc"></p>
+          <div class="table-wrap" id="flows"></div>
+        </div>
+      </div>
+    </section>
+
+    <section role="tabpanel" id="panel-quality" aria-labelledby="tab-quality" hidden>
+      <div class="grid" id="quality-tiles"></div>
+      <div class="grid" id="verdict-tiles"></div>
+      <div class="grid">
+        <div class="card span-8">
+          <h2>Agent answers by result</h2>
+          <p class="desc">Verified means the automatic check passed. The check can be wrong, so callers should still look at the source. Click a bar to see its requests.</p>
+          <div class="chart" id="chart-answers"></div>
+        </div>
+        <div class="card span-4">
+          <h2>Why answers fell short</h2>
+          <p class="desc">Agent answers that were not verified. Click one to see its requests.</p>
+          <div id="stop-reasons"></div>
+        </div>
+      </div>
+    </section>
+
+    <section role="tabpanel" id="panel-speed" aria-labelledby="tab-speed" hidden>
+      <div class="grid" id="speed-tiles"></div>
+      <div class="grid">
+        <div class="card">
+          <h2>Time to answer a code question</h2>
+          <p class="desc">Half of the answers were faster than the typical line. 1 in 20 was slower than the slow line.</p>
+          <div class="chart" id="chart-speed"></div>
+        </div>
+        <div class="card">
+          <h2>By request type</h2>
+          <div class="table-wrap" id="speed-tools"></div>
+        </div>
+        <div class="card">
+          <h2>By model</h2>
+          <div class="table-wrap" id="speed-models"></div>
+        </div>
+      </div>
+    </section>
+
+    <section role="tabpanel" id="panel-system" aria-labelledby="tab-system" hidden>
+      <div class="grid" id="system-tiles"></div>
+      <div class="grid">
+        <div class="card span-6">
+          <h2>Connections</h2>
+          <p class="desc" id="components-desc"></p>
+          <div class="table-wrap" id="components"></div>
+        </div>
+        <div class="card span-6">
+          <h2>Connected agents</h2>
+          <p class="desc">Programs that sent requests in this period.</p>
+          <div class="table-wrap" id="clients"></div>
+        </div>
+        <div class="card">
+          <h2>Database</h2>
+          <p class="desc" id="database-desc"></p>
+          <div id="database-meter"></div>
+          <div class="table-wrap" id="database"></div>
+        </div>
+        <div class="card span-6">
+          <h2>What's in the search table</h2>
+          <p class="desc">Chunks per project, counted once an hour.</p>
+          <div id="projects"></div>
+        </div>
+        <div class="card span-6">
+          <h2>Database size over time</h2>
+          <p class="desc">The whole database, shared with other projects.</p>
+          <div class="chart" id="chart-database"></div>
+        </div>
+        <div class="card span-6">
+          <h2>What the archive holds</h2>
+          <p class="desc" id="purge-desc"></p>
+          <div class="table-wrap" id="purge"></div>
+        </div>
+        <div class="card span-6">
+          <h2>Rows in the search table</h2>
+          <p class="desc">Chunks of code and notes over time.</p>
+          <div class="chart" id="chart-vector-rows"></div>
+        </div>
+        <div class="card">
+          <h2>Database speed</h2>
+          <p class="desc">Time spent turning text into search data, saving it and searching it.</p>
+          <div class="table-wrap" id="indexing"></div>
+        </div>
+        <div class="card">
+          <h2>Outages</h2>
+          <p class="desc">Times a check failed in this period. Restarts count.</p>
+          <div class="table-wrap" id="outages"></div>
+        </div>
+        <div class="card">
+          <h2>Storage on this machine</h2>
+          <div class="table-wrap" id="storage"></div>
+        </div>
+      </div>
+    </section>
+  </main>
+</div>
+<dialog class="trace" id="trace" aria-labelledby="trace-title">
+  <div class="trace-head"><h2 id="trace-title">Request</h2><button class="btn" id="trace-close" type="button">Close</button></div>
+  <div id="trace-body"></div>
+</dialog>
+<div class="tooltip" id="tooltip" role="status" aria-live="polite"></div>
+<noscript>This dashboard needs JavaScript.</noscript>
+</body>
+</html>

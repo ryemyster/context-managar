@@ -140,6 +140,8 @@ METRICS_PERSIST        = os.getenv("METRICS_PERSIST", "true").strip().lower() no
 METRICS_DB_PATH        = _resolve_outside_repo(
     os.getenv("METRICS_DB_PATH", str(default_metrics_db_path(OUTPUT_DIR))), REPO_ROOT, "METRICS_DB_PATH"
 )
+# The dashboard's request list shows the first 200 characters of each question.
+METRICS_STORE_TASK_TEXT = os.getenv("METRICS_STORE_TASK_TEXT", "true").strip().lower() not in {"0", "false", "no", "off"}
 METRICS_RETENTION_DAYS = int(os.getenv("METRICS_RETENTION_DAYS", "90"))   # 0 = keep forever
 
 STATS_HOST                 = os.getenv("STATS_HOST", "127.0.0.1")
@@ -148,6 +150,14 @@ STATS_POLL_INTERVAL_S      = float(os.getenv("STATS_POLL_INTERVAL_S", "60"))    
 STATS_DEEP_POLL_INTERVAL_S = float(os.getenv("STATS_DEEP_POLL_INTERVAL_S", "900"))  # full /health (embeds + vector probe)
 STATS_REST_URL             = os.getenv("STATS_REST_URL", "http://127.0.0.1:8088").rstrip("/")
 STATS_MCP_URL              = os.getenv("STATS_MCP_URL", "http://127.0.0.1:8089/mcp").rstrip("/")
+# Optional: US dollars per million input tokens of the model that calls this engine.
+# The dashboard shows savings in dollars only when this is set.
+STATS_INPUT_PRICE_PER_M    = float(os.getenv("STATS_INPUT_PRICE_PER_M") or 0)
+# Size limit of the Supabase plan, for the dashboard's warning. The free plan allows 500 MB
+# for a whole organization; 0 turns the warning off.
+SUPABASE_DB_LIMIT_MB       = float(os.getenv("SUPABASE_DB_LIMIT_MB") or 500)
+# Password for the dashboard (any user name). Required when STATS_HOST is not this machine.
+STATS_PASSWORD             = os.getenv("STATS_PASSWORD", "")
 STATS_LOG_DIR              = Path(_clean_env_path(os.getenv("STATS_LOG_DIR", "~/Library/Logs"))).expanduser()
 
 # ── Skip / filter rules ────────────────────────────────────────────────────────

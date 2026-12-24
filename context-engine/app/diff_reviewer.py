@@ -10,8 +10,8 @@ not be reviewed is listed in the result.
 import asyncio
 import re
 import time
-from . import config
-from .direct_answers import check_changed_documents
+from . import config, request_log
+from .direct_answers import check_changed_documents, repository_of_diff
 from .inference import inference
 from .logger import log
 
@@ -161,6 +161,9 @@ async def review_diff(diff_text: str) -> dict:
     generated = [note for note in notes if note.endswith("skipped")]
     not_reviewed = [note for note in notes if note not in generated]
     document_check = await asyncio.to_thread(check_changed_documents, diff_text)
+    entry = request_log.current()
+    if entry:
+        entry.repo = document_check.get("repository") or await asyncio.to_thread(repository_of_diff, diff_text)
     prompt_build_ms = int((time.monotonic() - started) * 1000)
 
     model_started = time.monotonic()
@@ -174,6 +177,7 @@ async def review_diff(diff_text: str) -> dict:
             left = list(dict.fromkeys(name for names, _ in parts[number - 1:] for name in names))
             not_reviewed.append(f"time limit reached, some or all of: {', '.join(left)}")
             break
+        request_log.set_step(f"Review part {number} of {len(parts)}: {', '.join(files)}"[:request_log.LABEL_CHARS])
         review = await _review_part(files, text)
         longest = max(longest, time.monotonic() - part_started)
         if "error" in review:
