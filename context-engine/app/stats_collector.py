@@ -754,11 +754,17 @@ class StatsCollector:
         growth = None
         purge: list[dict[str, Any]] = []
         kept = None
-        for table in (stats["code"], stats["archive"]):
-            size = (table.get("data_bytes") or 0) + (table.get("index_bytes") or 0)
-            if not size or not table.get("rows"):
+        # Deleting rows leaves their space inside the table for new ones. A table that was
+        # just purged looks as if its rows were huge, so the leaner table sets the size of a row.
+        sizes = [
+            (table, (table.get("data_bytes") or 0) + (table.get("index_bytes") or 0))
+            for table in (stats["code"], stats["archive"]) if table.get("rows")
+        ]
+        per_row = min((size / table["rows"] for table, size in sizes if size), default=0)
+        reusable = round(sum(size - per_row * table["rows"] for table, size in sizes if table is stats["archive"] and size))
+        for table, size in sizes:
+            if not size:
                 continue
-            per_row = size / table["rows"]
             if table.get("rows_last_7_days") is not None:
                 growth = (growth or 0) + per_row * table["rows_last_7_days"] / 7
             if table.get("throwaway"):
@@ -771,7 +777,8 @@ class StatsCollector:
             "limit_bytes": round(limit) or None,
             "used_rate": _rate(used, limit) if used is not None and limit else None,
             "growth_bytes_per_day": round(growth) if growth is not None else None,
-            "days_left": round(max(0, limit - used) / growth) if used is not None and limit and growth else None,
+            "reusable_bytes": reusable,
+            "days_left": round(max(0, limit - used + reusable) / growth) if used is not None and limit and growth else None,
             "throwaway": purge,
             "throwaway_old_rows": older if purge else None,
             "throwaway_old_bytes": old_bytes if purge else None,

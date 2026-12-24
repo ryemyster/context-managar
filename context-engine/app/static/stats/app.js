@@ -675,10 +675,11 @@ function renderSystem() {
   const room = state.series.database;
   if (room && !missing(room.used_bytes) && room.limit_bytes) {
     const level = room.used_rate >= 0.95 ? "critical" : room.used_rate >= 0.8 ? "warning" : "good";
+    const spare = room.reusable_bytes > 10 * 1048576 ? ` About ${bytes(room.reusable_bytes)} of that is empty space left by deleted rows, which new rows will fill first.` : "";
     const left = missing(room.days_left) ? "" : room.days_left > 730 ? " At this rate it lasts more than two years." : ` At this rate it is full in about ${plural(room.days_left, "day")}.`;
     fill("database-meter", status(level, `${bytes(room.used_bytes)} of ${bytes(room.limit_bytes)} used, ${percent(room.used_rate)}`),
       el("div", { class: "meter " + level, role: "meter", "aria-valuemin": 0, "aria-valuemax": 100, "aria-valuenow": Math.round(room.used_rate * 100), "aria-label": "Database space used" }, el("div", { width: Math.min(100, room.used_rate * 100) + "%" })),
-      el("div", { class: "sub", text: (missing(room.growth_bytes_per_day) ? "" : `Grew about ${bytes(room.growth_bytes_per_day)} a day over the last week.${left} `) + "Warns at 80%. The limit is SUPABASE_DB_LIMIT_MB." }));
+      el("div", { class: "sub", text: (missing(room.growth_bytes_per_day) ? "" : `Grew about ${bytes(room.growth_bytes_per_day)} a day over the last week.${left}${spare} `) + "Warns at 80%. The limit is SUPABASE_DB_LIMIT_MB." }));
   } else fill("database-meter");
   const kinds = (room && room.throwaway) || [];
   $("purge-desc").textContent = "Throwaway rows can be cleared. Curated notes, issue audits, project files and runs an agent marked keep are always kept.";

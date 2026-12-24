@@ -357,3 +357,23 @@ def test_database_warning_can_be_turned_off(store, monkeypatch):
     sink.flush()
     space = StatsCollector(db_path=db, output_dir=root).series("24h", now=now)["database"]
     assert space["used_rate"] is None and space["limit_bytes"] is None and space["days_left"] is None
+
+
+def test_space_left_by_a_purge_is_not_counted_as_growth(store, monkeypatch):
+    root, db = store
+    monkeypatch.setattr(config, "SUPABASE_DB_LIMIT_MB", 500)
+    mb = 1024 * 1024
+    sink = MetricsSink()
+    sink.enable(True)
+    now = time.time()
+    # 100 rows of 1 MB were left after deleting 100 more; the table is still 200 MB.
+    sink._put("health", (now - 5, "rest_deep", 1, 1.0, json.dumps({"database": {
+        "database_bytes": 300 * mb,
+        "code": {"table": "c", "rows": 100, "data_bytes": 60 * mb, "index_bytes": 40 * mb, "rows_last_7_days": 0},
+        "archive": {"table": "a", "rows": 100, "data_bytes": 100 * mb, "index_bytes": 100 * mb, "rows_last_7_days": 70},
+    }})))
+    sink.flush()
+    space = StatsCollector(db_path=db, output_dir=root).series("24h", now=now)["database"]
+    assert space["growth_bytes_per_day"] == 10 * mb
+    assert space["reusable_bytes"] == 100 * mb
+    assert space["days_left"] == 30   # 200 MB under the limit and 100 MB to refill
