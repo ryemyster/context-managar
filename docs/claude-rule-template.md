@@ -13,11 +13,22 @@ it exact owner/repo-relative paths and focus symbols. Let the existing Context
 Engine Agent plan, search memory, scan, grep, read, verify, and repair its
 answer.
 
+Pick the tool by the job:
+
+- **Exact name, text or file:** your own search (`rg`, `find`, `ls`), or
+  `find_in_code` if you have no shell.
+- **Comparing lists, counting, or finding everything missing or unused:** a script.
+- **How one function, file or behavior works:** `investigate_codebase`.
+
 Ask one narrow question per `investigate_codebase` call: one function, file or
 behavior, with its path when known. Split a multi-part question into separate
 calls and send them one at a time, because runs share one local model. Check each
 answer against the cited source before relying on it. Treat an answer marked
 `[NOT VERIFIED` as a lead, not a fact.
+
+If one of the first two kinds is sent to `investigate_codebase` anyway, the engine
+answers two of them by script, without the model: which names in a document are
+missing from a folder (give both paths), and where one exact name is used.
 
 Use `load_context` for a bounded pre-task context bundle, `review_diff` after
 editing, `audit_issue` for evidence-based issue investigation, and

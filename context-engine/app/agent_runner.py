@@ -17,6 +17,7 @@ from pathlib import Path
 
 from . import config
 from . import tool_registry
+from .direct_answers import DirectAnswer, answer_directly
 from .inference import (
     agent_overhead_chars,
     agent_prefix,
@@ -25,6 +26,7 @@ from .inference import (
     shrunk_budget,
 )
 from .logger import log
+from .search_first import find_leads
 
 _BASE_SYSTEM_PROMPT = (
     "You are a read-only code analysis agent. Use the enabled tools to gather "
@@ -195,6 +197,29 @@ def _evidence_coverage(required_paths: list[str], tool_calls_made: list[dict]) -
         "missing_paths": missing,
         "complete": not missing,
     }
+
+
+def _direct_result(direct: DirectAnswer, required_paths: list[str]) -> AgentResult:
+    """An agent result for an answer that came from a script."""
+    log.info("agent_runner answered by script tool=%s arguments=%s", direct.tool, direct.arguments)
+    required = list(dict.fromkeys(path.strip("/") for path in required_paths))
+    return AgentResult(
+        final_answer=direct.text,
+        iterations=0,
+        tool_calls_made=[{"name": direct.tool, "arguments": direct.arguments, "result": direct.text[:200]}],
+        verification={
+            "passed": True,
+            "method": "script",
+            "rationale": "Read directly from the files by a script; no model was used.",
+            "unsupported_claims": [],
+        },
+        evidence_coverage={
+            "required_paths": required,
+            "inspected_paths": sorted(direct.inspected) if len(direct.inspected) <= 50 else required,
+            "missing_paths": [],
+            "complete": True,
+        },
+    )
 
 
 def _tool_names(tool_defs: list[dict]) -> list[str]:
@@ -372,6 +397,13 @@ async def run_agent(
             denied_tools,
             allowed_scopes,
         )
+    # Questions a script answers exactly never reach the model. A caller that names
+    # tools or a prompt has asked for the agent, so it gets the agent.
+    if not tools and not system_prompt and tool_registry.scopes_allow_tool("grep", allowed_scopes):
+        direct = await asyncio.to_thread(answer_directly, task, required_paths)
+        if direct:
+            return _direct_result(direct, required_paths or [])
+
     tool_defs = tool_registry.get_tool_definitions(available_tools)
     system    = _build_system_prompt(tool_defs, system_prompt)
     required_paths = required_paths or []
@@ -407,6 +439,16 @@ async def run_agent(
         if memory_ctx:
             memory_hits = memory_ctx.count("---") + 1
             messages[1]["content"] = task + "\n\n" + memory_ctx
+
+    leads = ""
+    if "find_in_code" in available_tools:
+        try:
+            leads = await asyncio.to_thread(find_leads, task, required_paths)
+        except Exception as exc:   # a failed search must not stop the run
+            log.warning("agent_runner search_first failed: %s", exc)
+        if leads:
+            messages[1]["content"] += "\n\n" + leads
+            log.info("agent_runner search_first leads=%d chars=%d", leads.count("\n"), len(leads))
 
     t_start = time.monotonic()
 

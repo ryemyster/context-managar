@@ -22,6 +22,9 @@ context-engine/
     context_builder.py — /context orchestration
     scanner.py         — /scan logic
     search_worker.py   — /find + grep logic
+    direct_answers.py  — answers list and exact-name questions by script before the agent runs;
+                         checks names in changed documents for /diff-summary
+    search_first.py    — search results given to the agent before its first step
     route_extractor.py — /routes logic
     dependency_mapper.py — /dependencies logic
     repo_reader.py     — safe file reading + path guard (never bypass this)
@@ -356,5 +359,5 @@ curl -s -X POST http://localhost:8088/context \
 - Agent steps (select, answer, verify) must build prompts with `agent_prefix()` and put
   step-specific text last, or Ollama re-reads all the evidence on every step
 - MCP tool schemas live only in `mcp_server.TOOLS`
-- The "one narrow question" rule for callers lives only in `NARROW_QUESTION_RULE`
+- The rule for callers (script, search or agent; one narrow question) lives only in `DELEGATION_RULE`
   (`app/templates/usage_guide.py`); the MCP instructions, the tool description and `/setup` use it

@@ -87,6 +87,7 @@ AGENT_MAX_REPAIR_ITERATIONS = int(os.getenv("AGENT_MAX_REPAIR_ITERATIONS",   "3"
 # Runs that end this way return their answer marked "not verified", and it never enters agent memory.
 UNVERIFIED_STOP_REASONS = frozenset({"verification_failed", "verification_unavailable"})
 AGENT_TOOL_RESULT_MAX_CHARS = int(os.getenv("AGENT_TOOL_RESULT_MAX_CHARS",   "3000"))   # truncate tool results to protect context window
+AGENT_SEARCH_FIRST_CHARS    = int(os.getenv("AGENT_SEARCH_FIRST_CHARS",      "1500"))   # search results given to the agent before its first step; 0 turns this off
 AGENT_EVIDENCE_MAX_CHARS    = int(os.getenv("AGENT_EVIDENCE_MAX_CHARS",      "20000"))  # conversation and tool evidence shown to every agent step, newest first; cut further when the loaded context is smaller
 
 # ── Paths ──────────────────────────────────────────────────────────────────────
@@ -101,7 +102,8 @@ MAX_FILE_BYTES       = int(os.getenv("MAX_FILE_BYTES",       "262144"))  # 256 K
 MAX_FILES_PER_SCAN   = int(os.getenv("MAX_FILES_PER_SCAN",   "80"))
 MAX_SNIPPETS_PER_QUERY = int(os.getenv("MAX_SNIPPETS_PER_QUERY", "20"))
 MAX_TOTAL_CHARS      = 3_500   # ~875 tokens — safe for 2048 ctx with prompt overhead
-DIFF_MAX_CHARS       = 8_000   # ~2000 tokens — diff budget (4096 ctx - 1024 output - overhead)
+DIFF_MAX_CHARS       = 8_000   # ~2000 tokens — the most of a diff that one review call reads; larger diffs take several calls
+DIFF_REVIEW_BUDGET_S = float(os.getenv("DIFF_REVIEW_BUDGET_S", "600"))  # no new part of a diff is started after this; keep below CONTEXT_ENGINE_MCP_RUN_TIMEOUT
 
 # ── Supabase ───────────────────────────────────────────────────────────────────
 SUPABASE_URL              = os.getenv("SUPABASE_URL",              "")
