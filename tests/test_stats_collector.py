@@ -329,7 +329,7 @@ def test_database_space_growth_and_warning(store, monkeypatch, used_mb, title):
     now = time.time()
     sink._put("health", (now - 5, "rest_deep", 1, 1.0, json.dumps({"database": {
         "database_bytes": used_mb * mb,
-        "code": {"table": "c", "rows": 100, "data_bytes": mb, "index_bytes": mb, "rows_last_7_days": 0},
+        "code": {"table": "c", "rows": 100, "data_bytes": 5 * mb, "index_bytes": 5 * mb, "rows_last_7_days": 0},
         "archive": {"table": "a", "rows": 1000, "data_bytes": 60 * mb, "index_bytes": 40 * mb, "rows_last_7_days": 70,
                     "throwaway": [{"kind": "Agent runs", "rows": 600, "older": {"30": 500, "90": 100}}]},
     }})))
