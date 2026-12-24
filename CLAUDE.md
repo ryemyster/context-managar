@@ -324,7 +324,7 @@ Use the `context-engine` MCP server for normal agent interaction:
 
 ```text
 investigate_codebase(
-  task="Read-only investigation for ryemyster/context-manager. Return evidence files, conclusions, and verification."
+  task="In ryemyster/context-manager/context-engine/app/agent_runner.py, what happens when a tool selection call times out?"
 )
 ```
 
@@ -356,3 +356,5 @@ curl -s -X POST http://localhost:8088/context \
 - Agent steps (select, answer, verify) must build prompts with `agent_prefix()` and put
   step-specific text last, or Ollama re-reads all the evidence on every step
 - MCP tool schemas live only in `mcp_server.TOOLS`
+- The "one narrow question" rule for callers lives only in `NARROW_QUESTION_RULE`
+  (`app/templates/usage_guide.py`); the MCP instructions, the tool description and `/setup` use it

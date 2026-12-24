@@ -28,17 +28,6 @@ MCP_PORT = int(os.getenv("CONTEXT_ENGINE_MCP_PORT", "8089"))
 # then 5 min without progress), and an investigation takes longer than that.
 PROGRESS_INTERVAL_S = 15.0
 
-INSTRUCTIONS = (
-    "Context Engine is a junior engineer. Prefer "
-    "investigate_codebase for repository investigation instead of manually "
-    "chaining advanced retrieval tools. The existing REST agent owns planning, "
-    "repository exploration, memory, verification, repair passes, and evidence. "
-    "The senior engineer owns architecture decisions and all repository writes. "
-    "Curated note storage is explicit through store_context_note only. "
-    "Large outputs are written to artifacts; MCP returns references and summaries "
-    "by default. Read artifacts selectively when additional detail is required."
-)
-
 _SCHEMAS = {tool["name"]: tool["inputSchema"] for tool in mcp_server.TOOLS}
 
 
@@ -99,7 +88,7 @@ async def call_tool(ctx, params) -> CallToolResult:
 server = Server(
     mcp_server.SERVER_NAME,
     version=mcp_server.SERVER_VERSION,
-    instructions=INSTRUCTIONS,
+    instructions=mcp_server.INSTRUCTIONS,
     on_list_tools=list_tools,
     on_call_tool=call_tool,
 )

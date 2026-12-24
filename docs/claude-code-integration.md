@@ -42,7 +42,7 @@ Use `investigate_codebase` for repository questions:
 
 ```text
 investigate_codebase(
-  task="Determine whether authentication protects all agent endpoints. Return route evidence, middleware evidence, gaps, and verification."
+  task="In ryemyster/context-manager/context-engine/app/middleware.py, which paths skip the API key check?"
 )
 ```
 
@@ -90,6 +90,11 @@ Add this to `CLAUDE.md` or `.claude/rules/context-engine.md`:
 Use the `context-engine` MCP server for non-trivial repository work.
 Prefer `investigate_codebase` for repository investigation; do not manually
 orchestrate advanced retrieval tools when delegation fits.
+Ask one narrow question per `investigate_codebase` call: one function, file or
+behavior, with its path when known. Split a multi-part question into separate
+calls and send them one at a time, because runs share one local model. Check each
+answer against the cited source before relying on it. Treat an answer marked
+`[NOT VERIFIED` as a lead, not a fact.
 Use `load_context` for bounded pre-task context and `review_diff` after edits.
 For advanced direct discovery, use `mode=context_safe` first; if results are
 thin, make one re-call without the mode flag before broadening reads.

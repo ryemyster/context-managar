@@ -69,6 +69,16 @@ Prefer `investigate_codebase` over manually chaining advanced tools. Advanced
 tools are for bounded primitive retrieval when the caller already knows the
 single operation it needs.
 
+Ask one narrow question per `investigate_codebase` call: one function, file or
+behavior, with its path when known. Split a multi-part question into separate
+calls and send them one at a time, because runs share one local model. Check each
+answer against the cited source before relying on it. Treat an answer marked
+`[NOT VERIFIED` as a lead, not a fact.
+
+Every client receives this rule in the server instructions and in the
+`investigate_codebase` description; REST callers get it from `/setup`. The text
+lives in `NARROW_QUESTION_RULE` in `app/templates/usage_guide.py`.
+
 Discovery endpoints are reference-first by default. `/scan`, `/find`,
 `/routes`, `/dependencies`, and `/vector-search` default to `detail="summary"`
 and return compact references plus `metadata` (`result_count`,
@@ -192,7 +202,7 @@ marker; the full run is at `artifact_path`.
 
 ```text
 investigate_codebase(
-  task="Determine whether authentication protects all agent endpoints. Return evidence files and any uncovered routes."
+  task="In ryemyster/context-manager/context-engine/app/middleware.py, which paths skip the API key check?"
 )
 ```
 

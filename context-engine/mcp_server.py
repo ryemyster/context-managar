@@ -25,6 +25,7 @@ os.environ.setdefault(
 sys.path.insert(0, os.path.dirname(__file__))
 from app import artifact_store, tool_registry
 from app.metrics_sink import sink as metrics_sink
+from app.templates.usage_guide import NARROW_QUESTION_RULE
 
 
 ENGINE_BASE = os.getenv("CONTEXT_ENGINE_URL", "http://localhost:8088").rstrip("/")
@@ -50,6 +51,18 @@ DISCOVERY_LIMIT_SCHEMA = {
     "maximum": 100,
     "description": "Maximum discovery references returned by REST.",
 }
+# Sent to every client on connect, by both the stdio and the HTTP transport.
+INSTRUCTIONS = (
+    "Context Engine is a junior engineer. Prefer "
+    "investigate_codebase for repository investigation instead of manually "
+    f"chaining advanced retrieval tools. {NARROW_QUESTION_RULE} "
+    "The existing REST agent owns planning, "
+    "repository exploration, memory, verification, repair passes, and evidence. "
+    "The senior engineer owns architecture decisions and all repository writes. "
+    "Curated note storage is explicit through store_context_note only. "
+    "Large outputs are written to artifacts; MCP returns references and summaries "
+    "by default. Read artifacts selectively when additional detail is required."
+)
 CAPABILITY_SCOPES = {"repo:read", "memory:read", "engine:read"}
 
 CONTROL_PLANE_DESCRIPTION = (
@@ -120,7 +133,7 @@ TOOLS = [
         "investigate_codebase",
         (
             "PRIMARY DELEGATION TOOL. Delegate a repository investigation to the "
-            "Context Engine junior engineer. Prefer this for codebase questions "
+            f"Context Engine junior engineer. {NARROW_QUESTION_RULE} Prefer this for codebase questions "
             "instead of manually chaining scan, search, summarize, or dependency "
             "tools. The existing agent searches memory, "
             "scans and reads repository files, verifies its answer, runs repair "
@@ -132,8 +145,8 @@ TOOLS = [
                 "type": "string",
                 "minLength": 1,
                 "description": (
-                    "A bounded delegation request. Include repository-relative paths, "
-                    "focus symbols, and a numbered output contract when known."
+                    "One narrow question, not a numbered list of them. Include "
+                    "repository-relative paths and focus symbols when known."
                 ),
             },
             "required_paths": {
@@ -950,15 +963,7 @@ async def handle(
                 "protocolVersion": PROTOCOL_VERSION,
                 "capabilities": {"tools": {"listChanged": False}},
                 "serverInfo": {"name": SERVER_NAME, "version": SERVER_VERSION},
-                "instructions": (
-                    "Context Engine is a junior engineer. Prefer "
-                    "investigate_codebase for repository investigation. Use advanced "
-                    "direct tools only for bounded primitive retrieval. The senior "
-                    "engineer verifies evidence and owns all repository writes. "
-                    "Large outputs are written to artifacts. MCP returns references "
-                    "and summaries by default; read artifacts selectively when "
-                    "additional detail is required."
-                ),
+                "instructions": INSTRUCTIONS,
             },
         )
 

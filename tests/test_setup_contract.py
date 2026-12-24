@@ -11,6 +11,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "context-engine
 
 from app import config
 from app.routes.health import setup
+from app.templates.usage_guide import NARROW_QUESTION_RULE
 
 
 @pytest.mark.asyncio
@@ -38,6 +39,7 @@ async def test_setup_is_context_safe_operational_playbook():
     assert "**Path Contract**" in body
     assert "**MCP Delegation Contract**" in body
     assert "`investigate_codebase` MCP tool" in body
+    assert NARROW_QUESTION_RULE in body
     assert "**Required Evidence**" in body
     assert "`required_paths`" in body
     assert "**Reference-First Lookups**" in body

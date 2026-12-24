@@ -2,6 +2,17 @@
 usage_guide.py — Clean, concise integration guide for connecting client agents.
 """
 
+# The one copy of this rule: /setup, the MCP server instructions and the
+# investigate_codebase description all use it, so every client sees the same text.
+NARROW_QUESTION_RULE = (
+    "Ask one narrow question per investigate_codebase call: one function, file or "
+    "behavior, with its path when known. Split a multi-part question into separate "
+    "calls and send them one at a time, because runs share one local model. Check "
+    "each answer against the cited source before relying on it. Treat an answer "
+    "marked [NOT VERIFIED as a lead, not a fact."
+)
+
+
 def get_usage_guide(
     base: str,
     repo: str,
@@ -28,6 +39,7 @@ def get_usage_guide(
         "- **MCP Delegation Contract**: This service is an MCP-connected junior engineering assistant. Prefer the "
         "`investigate_codebase` MCP tool for delegated repository work; use direct REST endpoints only for bounded "
         "primitive retrieval or service operations.\n"
+        f"- **One Narrow Question**: {NARROW_QUESTION_RULE}\n"
         "- **Path Contract**: Every repository path must be relative to `REPO_ROOT` and prefixed with `owner/repo` "
         "(e.g., `ryemyster/context-manager/context-engine/app`). Never pass bare paths (`.`, `/`, or `src`).\n"
         "- **Required Evidence**: When a delegation must inspect specific source files, pass their exact paths in "
@@ -54,8 +66,8 @@ def get_usage_guide(
 
         "## 3. Operational Workflow\n"
         "When executing repository tasks, follow this sequence:\n"
-        "1. **Delegate**: For open-ended repository investigation, call the MCP `investigate_codebase` tool with a bounded "
-        "task, exact must-read files in `required_paths`, and enough iterations for discovery, reading, and synthesis. "
+        "1. **Delegate**: For open-ended repository investigation, call the MCP `investigate_codebase` tool with one narrow "
+        "question, exact must-read files in `required_paths`, and enough iterations for discovery, reading, and synthesis. "
         "The MCP adapter owns REST start/poll mechanics. If the task is "
         "still ambiguous, ask clarifying questions before scanning broadly.\n"
         "2. **Discover**: For single bounded lookups, search via `/find` or `/vector-search` using `mode=context_safe`.\n"
