@@ -15,7 +15,7 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from . import config
+from . import config, request_log
 from . import tool_registry
 from .direct_answers import DirectAnswer, answer_directly
 from .inference import (
@@ -57,6 +57,7 @@ class AgentResult:
     verification: dict = field(default_factory=dict)
     evidence_coverage: dict = field(default_factory=dict)
     unknown_tools: list[str] = field(default_factory=list)
+    source_chars: int | None = None   # repository text read for the caller, each result once
 
 
 def _coerce_arguments(raw) -> dict:
@@ -205,6 +206,7 @@ def _direct_result(direct: DirectAnswer, required_paths: list[str]) -> AgentResu
     required = list(dict.fromkeys(path.strip("/") for path in required_paths))
     return AgentResult(
         final_answer=direct.text,
+        source_chars=direct.source_chars,
         iterations=0,
         tool_calls_made=[{"name": direct.tool, "arguments": direct.arguments, "result": direct.text[:200]}],
         verification={
@@ -220,6 +222,15 @@ def _direct_result(direct: DirectAnswer, required_paths: list[str]) -> AgentResu
             "complete": True,
         },
     )
+
+
+def _source_chars(tool_calls_made: list[dict]) -> int:
+    """Size of the repository text the agent read, counting a repeated result once."""
+    return sum(len(text) for text in {
+        str(call["evidence"]) for call in tool_calls_made
+        if call.get("evidence") and call.get("name") in {"read_file", "scan_directory", "find_in_code", "grep"}
+        and not str(call["evidence"]).startswith("[")
+    })
 
 
 def _tool_names(tool_defs: list[dict]) -> list[str]:
@@ -475,6 +486,7 @@ async def run_agent(
         log.info("agent_runner verifier passed=%s", verification.get("passed"))
 
         if verification.get("passed") is False:
+            request_log.add_note("The check rejected the answer; trying once more", str(verification.get("rationale") or ""))
             repair_prompt = _build_repair_prompt(verification)
             messages.append({"role": "user", "content": repair_prompt})
             log.info("agent_runner repair_pass starting claims=%d",
@@ -520,6 +532,7 @@ async def run_agent(
             {key: value for key, value in call.items() if key != "evidence"}
             for call in tool_calls_made
         ],
+        source_chars=_source_chars(tool_calls_made),
         stopped_reason=stopped_reason,
         message_history=messages,
         memory_context_used=bool(memory_ctx),
@@ -849,7 +862,9 @@ async def _execute_loop(
             )
             log.debug("agent_runner tool name=%s args_keys=%s", name, list(arguments.keys()))
 
+            tool_started = time.monotonic()
             result = await tool_registry.execute_tool(name, arguments, allowed_scopes=allowed_scopes)
+            tool_ms = (time.monotonic() - tool_started) * 1000
 
             if name == "update_plan" and result.ok:
                 try:
@@ -858,6 +873,9 @@ async def _execute_loop(
                     pass
 
             serialized = _serialize_tool_result(result)
+            entry = request_log.current()
+            if entry:
+                entry.add_tool_call(name, arguments, serialized, tool_ms, result.ok)
             tool_calls_made.append({
                 "name":      name,
                 "arguments": arguments,

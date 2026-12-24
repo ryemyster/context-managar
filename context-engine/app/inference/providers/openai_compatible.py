@@ -2,6 +2,7 @@
 
 import httpx
 
+from ... import model_usage
 from ...logger import log
 from ._http import raise_with_detail
 from ..models import (
@@ -94,7 +95,12 @@ class OpenAICompatibleProvider:
             timeout=request.timeout,
         )
         raise_with_detail(response)
-        return self._message(response.json())
+        body = response.json()
+        counts = body.get("usage") or {}
+        model_usage.report(model_usage.Usage(
+            tokens_in=counts.get("prompt_tokens"), tokens_out=counts.get("completion_tokens"),
+        ))
+        return self._message(body)
 
     async def embed(self, request: EmbeddingRequest) -> list[float] | None:
         response = await self.get_client().post(

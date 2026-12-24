@@ -51,6 +51,7 @@ Primary tools:
 | `review_diff` | `POST /diff-summary` | Risk review after edits; send the whole diff, it is reviewed in parts |
 | `audit_issue` | Issue-auditor start, then status polling | Evidence-based issue audit |
 | `store_context_note` | `POST /store-context-note` | Durable curated plans, decisions, and triage notes |
+| `close_runs` | `POST /agents/run/close` | Keep, forget or mark wrong the runs a session made |
 
 Advanced direct tools:
 
@@ -81,6 +82,10 @@ behavior, with its path when known. Split a multi-part question into separate
 calls and send them one at a time, because runs share one local model. Check each
 answer against the cited source before relying on it. Treat an answer marked
 `[NOT VERIFIED` as a lead, not a fact.
+
+When your work is finished, call `close_runs` with the run ids you made
+(`agents-run-...`): **keep** if later sessions need it, **done** if not, **wrong** if
+the answer was wrong. Done and wrong runs are deleted from shared memory.
 
 If one of the first two kinds is sent to `investigate_codebase` anyway, the engine
 answers two of them by script, without the model: which names in a document are

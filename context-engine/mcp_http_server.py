@@ -12,6 +12,7 @@ import asyncio
 import contextlib
 import json
 import os
+import re
 from typing import Any
 
 import uvicorn
@@ -64,8 +65,17 @@ async def _report_progress(ctx, name: str) -> None:
         elapsed += PROGRESS_INTERVAL_S
 
 
+def _client_name(ctx) -> str:
+    """The calling program, from its User-Agent ("claude-code/2.1.0 (cli)" -> "claude-code")."""
+    request = getattr(ctx, "request", None)
+    agent = request.headers.get("user-agent", "") if request is not None else ""
+    match = re.match(r"[A-Za-z][\w .-]{0,39}", agent)
+    return match.group().strip() if match else ""
+
+
 async def call_tool(ctx, params) -> CallToolResult:
     arguments = params.arguments or {}
+    mcp_server.client_name.set(_client_name(ctx))
     problem = _argument_problem(params.name, arguments)
     if problem:
         return _error(problem)

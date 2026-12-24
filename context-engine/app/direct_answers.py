@@ -34,6 +34,7 @@ class DirectAnswer:
     arguments: dict
     text: str
     inspected: set[str]   # repository-relative files that were read in full
+    source_chars: int | None = None   # text the caller would have had to read; None = it had an equal shortcut
 
 
 _MAX_TASK_CHARS = 600
@@ -247,7 +248,7 @@ def _compare_names(document: Path, folders: list[Path]) -> DirectAnswer:
     ]
     return DirectAnswer(
         "compare_names", {"document": doc, "folders": [rel_path(folder) for folder in folders]},
-        "\n\n".join(parts), {doc, *sources},
+        "\n\n".join(parts), {doc, *sources}, source_chars=len(text),
     )
 
 
@@ -317,13 +318,17 @@ def _find_name(name: str, scopes: list[Path]) -> DirectAnswer:
 _HISTORY = re.compile(r"(?:^|/)(?:CHANGELOG|MIGRATION|HISTORY)[^/]*$", re.I)
 
 
-def _added_document_lines(diff_text: str) -> dict[str, list[tuple[int, str]]]:
-    """Added lines of each changed document in a git diff, with their new line numbers."""
+def _is_checked_document(path: str) -> bool:
+    return Path(path).suffix in _DOC_SUFFIXES and not _HISTORY.search(path)
+
+
+def _added_lines(diff_text: str) -> dict[str, list[tuple[int, str]]]:
+    """Added lines of each changed file in a git diff, with their new line numbers."""
     added: dict[str, list[tuple[int, str]]] = {}
     for file_diff in re.split(r"(?m)^(?=diff --git )", diff_text):
         header, *hunks = re.split(r"(?m)^(?=@@ )", file_diff)
         target = re.search(r"(?m)^\+\+\+ (?:b/)?(\S+)", header)
-        if not target or Path(target[1]).suffix not in _DOC_SUFFIXES or _HISTORY.search(target[1]):
+        if not target or target[1] == "/dev/null":
             continue
         for hunk in hunks:
             start = re.match(r"@@ -\S+ \+(\d+)", hunk)
@@ -354,13 +359,20 @@ def _repository_of(added: dict[str, list[tuple[int, str]]]) -> Path | None:
     return matches[0] if len(matches) == 1 else None
 
 
+def repository_of_diff(diff_text: str) -> str | None:
+    """owner/repo a diff belongs to, when exactly one repository on disk holds its lines."""
+    added = _added_lines(diff_text)
+    repo = _repository_of(added) if added else None
+    return rel_path(repo) if repo else None
+
+
 def check_changed_documents(diff_text: str) -> dict:
     """Names on added document lines that no code file in the repository has.
 
     Returns {} when no document changed, or {"skipped": reason} when the diff does
     not match one repository on disk.
     """
-    added = _added_document_lines(diff_text)
+    added = {path: lines for path, lines in _added_lines(diff_text).items() if _is_checked_document(path)}
     if not added:
         return {}
     repo = _repository_of(added)

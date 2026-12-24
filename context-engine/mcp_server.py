@@ -13,6 +13,7 @@ import json
 import os
 import sys
 import time
+from contextvars import ContextVar
 from pathlib import Path
 from typing import Any
 
@@ -425,6 +426,43 @@ TOOLS = [
         read_only=False,
     ),
     _schema(
+        "close_runs",
+        (
+            "MEMORY CLEANUP TOOL. When your work is finished, say what became of the "
+            "investigate_codebase runs you made in this session, by run id (the "
+            "artifact_id that starts with agents-run-). keep: useful to later "
+            "sessions. done: no longer needed, so it is deleted from shared memory. "
+            "wrong: the answer turned out wrong, so it is deleted and counted "
+            "against the checker. Close only runs you made yourself. Notes, project "
+            "files and other runs are not touched."
+        ),
+        {
+            "runs": {
+                "type": "array",
+                "minItems": 1,
+                "maxItems": 50,
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "run_id": {"type": "string", "pattern": "^agents-run-[0-9a-f]{16}$"},
+                        "verdict": {"type": "string", "enum": ["keep", "done", "wrong"]},
+                        "note": {
+                            "type": "string",
+                            "maxLength": 500,
+                            "description": "For wrong: what was wrong, in one sentence.",
+                        },
+                    },
+                    "required": ["run_id", "verdict"],
+                    "additionalProperties": False,
+                },
+            },
+        },
+        ["runs"],
+        read_only=False,
+        destructive=True,
+        idempotent=True,
+    ),
+    _schema(
         "route_analysis",
         (
             "ADVANCED DIRECT TOOL. Call the existing POST /routes workflow for a "
@@ -528,8 +566,14 @@ def _write(message: dict[str, Any]) -> None:
     sys.stdout.flush()
 
 
+# Name of the program that called the MCP server, for the dashboard; set per call.
+client_name: ContextVar[str] = ContextVar("client_name", default="")
+
+
 def _headers() -> dict[str, str]:
-    headers = {"Accept": "application/json"}
+    headers = {"Accept": "application/json", "X-Context-Source": "mcp"}
+    if client_name.get():
+        headers["X-Context-Client"] = client_name.get()
     if ENGINE_API_KEY:
         headers["X-API-Key"] = ENGINE_API_KEY
     return headers
@@ -695,6 +739,8 @@ def _summarize_payload(name: str, payload: dict[str, Any]) -> str:
             f"Stored context note '{payload.get('artifact_id', 'unknown')}' "
             f"for {payload.get('retrieval_hints', {}).get('filters', {}).get('repo', 'unknown repo')}."
         )
+    if name == "close_runs":
+        return "; ".join(f"{run['run_id']}: {run['result'].replace('_', ' ')}" for run in payload.get("closed") or [])
     if name == "draft_file":
         code_len = len(payload.get("code") or "")
         return f"Draft generated for {payload.get('file', 'file')} in {payload.get('mode', 'edit')} mode; {code_len} characters of code."
@@ -938,6 +984,7 @@ async def _dispatch_tool(name: str, arguments: dict[str, Any]) -> dict[str, Any]
         "dependency_analysis": "/dependencies",
         "vector_search": "/vector-search",
         "store_context_note": "/store-context-note",
+        "close_runs": "/agents/run/close",
         "route_analysis": "/routes",
         "draft_file": "/draft",
         "scaffold_files": "/scaffold",

@@ -36,7 +36,11 @@ CREATE TABLE IF NOT EXISTS samples (
     duration_ms  REAL,
     outcome      TEXT,
     status_code  INTEGER,
-    size_bytes   INTEGER
+    size_bytes   INTEGER,
+    tokens_in    INTEGER,
+    tokens_out   INTEGER,
+    output_ms    REAL,
+    load_ms      REAL
 );
 CREATE INDEX IF NOT EXISTS samples_kind_ts ON samples (kind, ts);
 CREATE INDEX IF NOT EXISTS samples_ts ON samples (ts);
@@ -50,11 +54,82 @@ CREATE TABLE IF NOT EXISTS health_checks (
 );
 CREATE INDEX IF NOT EXISTS health_checks_target_ts ON health_checks (target, ts);
 
+CREATE TABLE IF NOT EXISTS requests (
+    id             TEXT PRIMARY KEY,
+    ts             REAL NOT NULL,
+    tool           TEXT NOT NULL,
+    task           TEXT,
+    repo           TEXT,
+    source         TEXT,
+    client         TEXT,
+    handled_by     TEXT,
+    outcome        TEXT,
+    reason         TEXT,
+    duration_ms    REAL,
+    queue_ms       REAL,
+    model_ms       REAL,
+    model_calls    INTEGER,
+    tokens_in      INTEGER,
+    tokens_out     INTEGER,
+    source_chars   INTEGER,
+    returned_chars INTEGER,
+    artifact       TEXT,
+    steps          TEXT
+);
+CREATE INDEX IF NOT EXISTS requests_ts ON requests (ts);
+
+CREATE TABLE IF NOT EXISTS verdicts (
+    id             TEXT PRIMARY KEY,
+    ts             REAL NOT NULL,
+    verdict        TEXT NOT NULL,
+    note           TEXT,
+    client         TEXT
+);
+
 CREATE TABLE IF NOT EXISTS dropped_samples (
     ts           REAL    NOT NULL,
     count        INTEGER NOT NULL
 );
 """
+
+
+# Columns added after the first release; an existing database gets them on connect.
+ADDED_COLUMNS = {
+    "samples": {"tokens_in": "INTEGER", "tokens_out": "INTEGER", "output_ms": "REAL", "load_ms": "REAL"},
+    "requests": {"artifact": "TEXT", "steps": "TEXT"},
+}
+
+REQUEST_COLUMNS = (
+    "id", "ts", "tool", "task", "repo", "source", "client", "handled_by", "outcome", "reason", "duration_ms",
+    "queue_ms", "model_ms", "model_calls", "tokens_in", "tokens_out", "source_chars", "returned_chars",
+    "artifact", "steps",
+)
+
+_INSERTS = {
+    "sample": (
+        "INSERT INTO samples (ts, kind, key, duration_ms, outcome, status_code, size_bytes, "
+        "tokens_in, tokens_out, output_ms, load_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+    ),
+    "health": "INSERT INTO health_checks (ts, target, ok, latency_ms, detail_json) VALUES (?, ?, ?, ?, ?)",
+    "verdict": "INSERT OR REPLACE INTO verdicts (id, ts, verdict, note, client) VALUES (?, ?, ?, ?, ?)",
+    "request": (
+        f"INSERT OR REPLACE INTO requests ({', '.join(REQUEST_COLUMNS)}) "
+        f"VALUES ({', '.join('?' * len(REQUEST_COLUMNS))})"
+    ),
+}
+
+
+def _add_missing_columns(conn: sqlite3.Connection) -> None:
+    for table, columns in ADDED_COLUMNS.items():
+        present = {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}
+        for name, kind in columns.items():
+            if name in present:
+                continue
+            try:
+                conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {kind}")
+            except sqlite3.OperationalError as exc:
+                if "duplicate column" not in str(exc):   # another service just added it
+                    raise
 
 
 def connect(path: Path | None = None, *, readonly: bool = False) -> sqlite3.Connection:
@@ -68,6 +143,7 @@ def connect(path: Path | None = None, *, readonly: bool = False) -> sqlite3.Conn
         conn.execute("PRAGMA journal_mode=WAL")
         conn.execute("PRAGMA synchronous=NORMAL")
         conn.executescript(SCHEMA)
+        _add_missing_columns(conn)
     conn.row_factory = sqlite3.Row
     return conn
 
@@ -95,9 +171,18 @@ class MetricsSink:
         *,
         status_code: int | None = None,
         size_bytes: int | None = None,
+        tokens_in: int | None = None,
+        tokens_out: int | None = None,
+        output_ms: float | None = None,
+        load_ms: float | None = None,
     ) -> None:
         """Queue one metric sample. Never raises."""
-        self._put("sample", (time.time(), kind, key, duration_ms, outcome, status_code, size_bytes))
+        self._put("sample", (time.time(), kind, key, duration_ms, outcome, status_code, size_bytes,
+                             tokens_in, tokens_out, output_ms, load_ms))
+
+    def record_request(self, row: dict[str, Any]) -> None:
+        """Queue one finished request (see request_log.py). Never raises."""
+        self._put("request", tuple(row.get(name) for name in REQUEST_COLUMNS))
 
     def record_health_check(
         self,
@@ -109,6 +194,10 @@ class MetricsSink:
         """Queue one health probe result. Never raises."""
         detail_json = json.dumps(detail, default=str, separators=(",", ":")) if detail else None
         self._put("health", (time.time(), target, 1 if ok else 0, latency_ms, detail_json))
+
+    def record_verdict(self, run_id: str, verdict: str, note: str | None, client: str | None) -> None:
+        """Queue what a caller said about an answer. Never raises."""
+        self._put("verdict", (run_id, time.time(), verdict, note, client))
 
     def flush(self) -> None:
         """Write all queued rows now (used by tests and shutdown)."""
@@ -142,34 +231,23 @@ class MetricsSink:
             self._drain()
 
     def _drain(self) -> None:
-        samples: list[tuple] = []
-        health: list[tuple] = []
+        rows: dict[str, list[tuple]] = {}
         while True:
             try:
                 table, row = self._queue.get_nowait()
             except queue.Empty:
                 break
-            (samples if table == "sample" else health).append(row)
-        if not samples and not health:
+            rows.setdefault(table, []).append(row)
+        if not rows:
             return
-        unwritten = len(samples) + len(health)
+        unwritten = sum(len(batch) for batch in rows.values())
         dropped = self._dropped
         try:
             conn = connect()
             try:
                 with conn:
-                    if samples:
-                        conn.executemany(
-                            "INSERT INTO samples (ts, kind, key, duration_ms, outcome, status_code, size_bytes) "
-                            "VALUES (?, ?, ?, ?, ?, ?, ?)",
-                            samples,
-                        )
-                    if health:
-                        conn.executemany(
-                            "INSERT INTO health_checks (ts, target, ok, latency_ms, detail_json) "
-                            "VALUES (?, ?, ?, ?, ?)",
-                            health,
-                        )
+                    for table, batch in rows.items():
+                        conn.executemany(_INSERTS[table], batch)
                     if dropped:
                         conn.execute("INSERT INTO dropped_samples (ts, count) VALUES (?, ?)", (time.time(), dropped))
                 unwritten = 0  # committed: a later prune error must not count these as dropped
@@ -197,6 +275,8 @@ class MetricsSink:
         with conn:
             conn.execute("DELETE FROM samples WHERE ts < ?", (cutoff,))
             conn.execute("DELETE FROM health_checks WHERE ts < ?", (cutoff,))
+            conn.execute("DELETE FROM requests WHERE ts < ?", (cutoff,))
+            conn.execute("DELETE FROM verdicts WHERE ts < ?", (cutoff,))
             conn.execute("DELETE FROM dropped_samples WHERE ts < ?", (cutoff,))
 
 

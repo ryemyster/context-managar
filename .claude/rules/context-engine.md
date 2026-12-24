@@ -19,6 +19,10 @@ calls and send them one at a time, because runs share one local model. Check eac
 answer against the cited source before relying on it. Treat an answer marked
 `[NOT VERIFIED` as a lead, not a fact.
 
+When your work is finished, call `close_runs` with the run ids you made
+(`agents-run-...`): **keep** if later sessions need it, **done** if not, **wrong** if
+the answer was wrong. Done and wrong runs are deleted from shared memory.
+
 If one of the first two kinds is sent to `investigate_codebase` anyway, the engine
 answers two of them by script, without the model: which names in a document are
 missing from a folder (give both paths), and where one exact name is used.

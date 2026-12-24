@@ -26,7 +26,7 @@ if [[ "${1:-}" == "--uninstall" ]]; then
   rm -f "$PLIST_PATH" && echo "✓ plist removed"
   echo "  metrics history and logs left in place. Remove manually if wanted:"
   echo "    rm -f $LOG_FILE"
-  echo "    (metrics DB path is printed on the dashboard footer)"
+  echo "    and the metrics folder beside OUTPUT_DIR (METRICS_DB_PATH)"
   exit 0
 fi
 
@@ -69,7 +69,8 @@ fi
 echo "✓ environment loaded from .env"
 
 if [[ "$STATS_HOST" != "127.0.0.1" && "$STATS_HOST" != "localhost" ]]; then
-  echo "  ⚠  STATS_HOST=$STATS_HOST exposes the dashboard beyond this machine; it has no auth."
+  echo "  ⚠  STATS_HOST=$STATS_HOST exposes the dashboard beyond this machine. It will not start"
+  echo "     without STATS_PASSWORD, and it needs TLS in front of it."
 fi
 
 mkdir -p "$(dirname "$LOG_FILE")" "$(dirname "$PLIST_PATH")"

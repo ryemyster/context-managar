@@ -31,7 +31,10 @@ context-engine/
     metrics.py         — in-process rolling metrics for /health and /stats
     metrics_sink.py    — persists metric samples + health checks to SQLite
     stats_collector.py — dashboard aggregation (metrics DB + artifact store)
-    templates/stats_dashboard.html — dashboard UI (no external assets)
+    request_log.py     — one row per request: who asked, who answered, result, tokens
+    archive_policy.py  — which archive rows may be purged; everything else is kept
+    model_usage.py     — token counts the model server reported for the last call
+    static/stats/      — dashboard page, script and styles (no external assets)
   .venv/               — Python venv (gitignored)
   requirements.txt     — pinned dependencies
 .env                   — env overrides (gitignored) — see .env.example
@@ -40,6 +43,7 @@ supabase/migrations/   — SQL applied via db query --linked (not db push)
 scripts/               — shell wrappers for each endpoint
   install-mcp.sh       — install/restart the MCP launchd service
   install-stats.sh     — install/restart the stats dashboard launchd service
+  purge-archive.sh     — clear throwaway rows from the Supabase archive (counts unless --apply)
 config/                — Claude Code and Codex MCP configuration examples
 docs/mcp-integration.md — MCP tools, installation, examples, and curl migration
 ```
@@ -253,6 +257,8 @@ Inference and agent workflows that produce artifacts write two places:
 1. **Supabase cloud** — embedded + upserted as vector chunks (primary, searchable across sessions).
    Engine output goes to `code_embeddings_archive`; `code_embeddings` holds only repo code and
    curated notes. Agent memory (`search_memory`) reads both; `/vector-search` reads the second
+   Diff reviews are not saved here, and an agent run is saved once (its record, not its Markdown).
+   `close_runs` removes runs by id
 2. **Disk backup** — `~/Library/Application Support/context-store/artifacts/` (crash recovery)
 
 **LRU eviction:** when the artifacts dir exceeds `ARTIFACTS_MAX_MB` (default 50MB), oldest files

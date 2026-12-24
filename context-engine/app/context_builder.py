@@ -21,7 +21,7 @@ Code model is used here (not reasoning) because:
 
 import asyncio
 
-from . import config
+from . import config, request_log
 from .repo_reader import walk_repo, read_file, rel_path, safe_resolve, build_snippet_block
 from .logger import log
 from .search_worker import find_in_repo
@@ -288,6 +288,7 @@ async def build_context(
             deduped.append((path, content))
 
     snippet_block = build_snippet_block(deduped)
+    request_log.add_source(len(snippet_block))
 
     # File list for the prompt (deterministic, no model)
     issue_audit = force_issue_audit or _is_issue_audit(task, focus)

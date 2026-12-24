@@ -29,27 +29,90 @@ embeddings separately with `ollama list`.
 
 ## Stats dashboard
 
-`http://localhost:9333` charts health, latency (time to serve), indexing (time
-to sync), usage, agent-run impact, and storage over time. It runs as its own
-launchd service so it can report REST or MCP being down.
+`http://localhost:9333` has six tabs: Overview, Savings, Requests, Quality, Speed
+and System. It runs as its own launchd service so it can report REST or MCP being
+down.
 
 ```bash
 bash scripts/install-stats.sh               # install / restart (needs install-native.sh first)
 bash scripts/install-stats.sh --uninstall   # remove
 curl -s localhost:9333/api/overview | python3 -m json.tool
 curl -s "localhost:9333/api/series?range=7d" | python3 -m json.tool
+curl -s "localhost:9333/api/requests?range=7d&limit=20" | python3 -m json.tool
 ```
 
 Data sources:
-- **Metrics DB** (`METRICS_DB_PATH`, default `<OUTPUT_DIR parent>/metrics/metrics.sqlite3`):
-  REST, MCP, model and vector latency samples, plus the dashboard's health polls
-  (every 60s; full `/health` every 5 min). History starts when REST and MCP are
-  restarted with metric persistence. Retained `METRICS_RETENTION_DAYS` (90).
-- **Artifact store** (`events.jsonl`, `records/`): usage, agent-run outcomes and
-  durations, context notes. Covers all history.
+- **Metrics DB** (`METRICS_DB_PATH`, default `<OUTPUT_DIR parent>/metrics/metrics.sqlite3`).
+  `requests` has one row per request: what was asked, by which client, who answered
+  (script, agent, model or search), the result, the time, and the tokens used.
+  `samples` has model and vector timings with the token counts the model server
+  reports. `health_checks` has the dashboard's own polls (every 60s; the full
+  `/health` every 15 min, with row counts for both Supabase tables). Kept for `METRICS_RETENTION_DAYS` (90).
+- **Artifact store** (`events.jsonl`, `records/`): agent runs from before the
+  request log existed. Tokens and savings were not recorded then, so they show as a dash.
 
-Dashboard health polls (`/healthcheck`, `/health`) appear dimmed as monitoring
-traffic and are excluded from the REST latency trend.
+Health checks and status polls are not saved as samples.
+
+### From a chart to a trace
+
+Clicking a bar, a legend entry or a reason opens the Requests tab narrowed to it, and
+clicking a request opens its trace: question, answer, automatic check, and every model
+and tool step with its time and tokens (`/api/requests/{id}`). Runs from before steps
+were recorded show their tool calls without times.
+
+### Tokens saved
+
+An estimate, from one formula (`stats_collector.saved_tokens`):
+
+```text
+(repository text read for the caller − text sent back) ÷ 4 characters per token
+```
+
+- A rejected, incomplete or failed answer saves nothing, and what was sent back counts as a cost.
+- Diff reviews, searches and scans claim no saving: the caller already has the text or
+  could run the same search.
+- It assumes the caller would have read the text once and used the answer.
+
+Tokens used by the local model are measured, not estimated. Set
+`STATS_INPUT_PRICE_PER_M` to also show the saving in dollars.
+
+### Database space
+
+The System tab shows how full the Supabase database is, how fast it grew over the last
+week, and when it would be full. Overview warns at 80%, or when less than 30 days are
+left. Set `SUPABASE_DB_LIMIT_MB` to your plan's limit (default 500, the free plan's,
+which counts every project in the organization). Sizes come from the
+`context_engine_storage()` function (`supabase/migrations/*_context_engine_storage.sql`).
+
+Most of the space is the archive table. It is cleared by kind, never by age alone:
+
+| Cleared once old | Always kept |
+|---|---|
+| Agent runs, diff reviews, saved searches, scans, summaries, drafts and context bundles | Curated notes, issue audits, project files (code, plans, strategy), runs an agent marked keep, and anything unrecognized |
+
+```bash
+bash scripts/purge-archive.sh                            # count only, over 30 days old
+bash scripts/purge-archive.sh --older-than 90 --apply    # save to a file, confirm, delete
+```
+
+Agents clean up after themselves with `close_runs`: they name the runs they made and mark
+each keep, done or wrong. Done and wrong runs leave the database at once. Agent runs are
+saved once, and diff reviews are not saved to the database at all; their reports stay on disk.
+
+The kinds are listed in `app/archive_policy.py`. The rows are saved under
+`~/Library/Application Support/context-store/backups/` without their vectors, which can
+be computed again from the text. The agent forgets the runs that are removed. Deleting
+frees space for new rows but does not lower the reported size; `vacuum full` on the
+archive table does, and locks it while it runs.
+
+### Serving it beyond this machine
+
+By default it listens on 127.0.0.1 and refuses any other host name. It will not start
+on another `STATS_HOST` without `STATS_PASSWORD` (HTTP Basic). Before putting it in
+the cloud it also needs TLS in front of it, real user accounts, and a database other
+than local SQLite; the page only talks to the three `/api` endpoints, so those can
+change without touching it. The Requests tab shows question text; set
+`METRICS_STORE_TASK_TEXT=false` to leave it out.
 
 ---
 

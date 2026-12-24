@@ -9,6 +9,8 @@ from collections import Counter, deque
 from dataclasses import dataclass, field
 from typing import Any
 
+from . import request_log
+from .model_usage import take as take_usage
 from .metrics_sink import sink
 
 
@@ -127,8 +129,9 @@ class MetricsStore:
         with self._lock:
             metric = self.endpoint_metrics.setdefault(key, RequestMetric())
             metric.record(status_code, duration_ms)
-        sink.enqueue("request", key, duration_ms, "error" if status_code >= 500 else "success",
-                     status_code=status_code)
+        if not request_log.is_monitoring():
+            sink.enqueue("request", key, duration_ms, "error" if status_code >= 500 else "success",
+                         status_code=status_code)
 
     def record_inference(
         self,
@@ -139,17 +142,25 @@ class MetricsStore:
         duration_ms: float,
         outcome: str,
     ) -> None:
+        usage = take_usage()
         key = f"{operation}:{provider}:{model}"
         with self._lock:
             metric = self.inference_metrics.setdefault(key, OutcomeMetric())
             metric.record(duration_ms, outcome)
-        sink.enqueue("inference", key, duration_ms, outcome)
+        if request_log.is_monitoring():
+            return
+        entry = request_log.current()
+        if entry and not operation.startswith("embed"):
+            entry.add_model_call(duration_ms, outcome == "success", usage.tokens_in, usage.tokens_out)
+        sink.enqueue("inference", key, duration_ms, outcome, tokens_in=usage.tokens_in,
+                     tokens_out=usage.tokens_out, output_ms=usage.output_ms, load_ms=usage.load_ms)
 
     def record_vector(self, *, operation: str, duration_ms: float, outcome: str) -> None:
         with self._lock:
             metric = self.vector_metrics.setdefault(operation, OutcomeMetric())
             metric.record(duration_ms, outcome)
-        sink.enqueue("vector", operation, duration_ms, outcome)
+        if not request_log.is_monitoring():
+            sink.enqueue("vector", operation, duration_ms, outcome)
 
     def record_agent_run(self, *, kind: str, duration_ms: float, outcome: str) -> None:
         with self._lock:

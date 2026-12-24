@@ -16,7 +16,7 @@ Keep output concise — Claude reads this to orient, then verifies source.
 import time
 from datetime import datetime, timezone
 from pathlib import Path
-from . import config
+from . import config, request_log
 from .inference import inference
 
 
@@ -30,6 +30,9 @@ def write(filename: str, content: str) -> str:
     out = config.OUTPUT_DIR / filename
     out.write_text(content, encoding="utf-8")
     _evict_if_needed()
+    entry = request_log.current()
+    if entry:
+        entry.artifact = filename
     return str(out)
 
 

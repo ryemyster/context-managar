@@ -8,19 +8,21 @@ import traceback
 import json
 import re
 from pathlib import Path
-from fastapi import APIRouter, HTTPException, BackgroundTasks
-from .. import agent_runner, artifact_store, config, supabase_vector, tool_registry
+from fastapi import APIRouter, HTTPException, BackgroundTasks, Request
+from .. import agent_runner, artifact_store, config, request_log, supabase_vector, tool_registry
 from .. import markdown_writer as mw
 from ..context_builder import _issue_numbers, build_context
 from ..inference import inference
 from ..issue_auditor import collect_agent_evidence, findings_from_evidence, insufficient_evidence_findings
 from ..logger import log
 from ..metrics import metrics
+from ..metrics_sink import sink as metrics_sink
+from ..middleware import caller
 from ..repo_reader import read_file, safe_resolve
 
 from ..models import (
     DraftRequest, DraftResponse, ScaffoldRequest, ScaffoldResponse, ScaffoldFileResult,
-    ToolCallRequest, AgentRunRequest, AgentRunResponse, IssueAuditRequest, IssueAuditResponse
+    ToolCallRequest, AgentRunRequest, AgentRunResponse, ClosedRun, CloseRunsRequest, CloseRunsResponse, RunVerdict, IssueAuditRequest, IssueAuditResponse
 )
 
 router = APIRouter()
@@ -209,20 +211,81 @@ async def agents_tools():
     return {"tools": tools}
 
 
+# Runs a caller closed as done or wrong. One that is closed while it is still being
+# indexed is removed again once indexing ends.
+_forgotten_runs: set[str] = set()
+
+
+@router.post("/agents/run/close", response_model=CloseRunsResponse)
+async def close_runs(req: CloseRunsRequest, request: Request):
+    """
+    Say what became of finished agent runs, by run id.
+
+    keep  — useful later: stays in memory, and the purge leaves it alone
+    done  — no longer needed: removed from memory
+    wrong — the answer was wrong: removed from memory, and counted on the dashboard
+
+    Only the named runs are touched. The local record stays for the dashboard's traces.
+    """
+    client = caller(request)["client"]
+    closed = []
+    for item in {run.run_id: run for run in req.runs}.values():
+        closed.append(ClosedRun(run_id=item.run_id, verdict=item.verdict, result=await _close_run(item, client)))
+    return CloseRunsResponse(closed=closed)
+
+
+async def _close_run(item: RunVerdict, client: str | None) -> str:
+    record = config.OUTPUT_DIR / "records" / f"{item.run_id}.json"
+    known = record.exists()
+    if known and json.loads(record.read_text(encoding="utf-8")).get("status") == "running":
+        return "still_running"
+    if await supabase_vector.is_available():
+        if item.verdict == "keep":
+            _forgotten_runs.discard(item.run_id)
+            rows = await supabase_vector.keep_run(item.run_id)
+        else:
+            _forgotten_runs.add(item.run_id)
+            rows = await supabase_vector.forget_run(item.run_id)
+    else:
+        rows = None
+    if not known and not rows:
+        _forgotten_runs.discard(item.run_id)
+        return "database_unavailable" if rows is None else "not_found"
+    metrics_sink.record_verdict(item.run_id, item.verdict, " ".join(item.note.split()) or None, client)
+    if rows is None:
+        return "database_unavailable"
+    if not rows:
+        return "not_saved"
+    return "kept" if item.verdict == "keep" else "forgotten"
+
+
 # The model serves one call at a time, so overlapping runs only spend each other's
 # time budgets. Extra runs wait here with status "running".
 _agent_run_slots = asyncio.Semaphore(config.AGENT_RUN_CONCURRENCY)
 
 
-async def _run_agent_background(run_id: str, req: AgentRunRequest) -> None:
+def _start_run_log(run_id: str, tool: str, body: dict, who: dict | None) -> request_log.RequestLog:
+    repos = request_log.request_repos(body)
+    return request_log.start(request_log.RequestLog(
+        id=run_id, tool=tool, task=str(body.get("task") or ""), repo=repos[0] if repos else None,
+        handled_by="agent", **(who or {}),
+    ))
+
+
+async def _run_agent_background(run_id: str, req: AgentRunRequest, who: dict | None = None) -> None:
     """Background worker for POST /agents/run. The run's time budget starts when
     it gets a slot."""
+    entry = _start_run_log(run_id, "investigate_codebase", req.model_dump(), who)
     queued = time.monotonic()
     async with _agent_run_slots:
         waited = time.monotonic() - queued
         if waited >= 1:
             log.info("agent/run waited %.1fs for a run slot run_id=%s", waited, run_id)
+        entry.queue_ms += waited * 1000
         await _run_agent_now(run_id, req)
+    record = json.loads((config.OUTPUT_DIR / "records" / f"{run_id}.json").read_text(encoding="utf-8"))
+    reason = (record.get("response") or {}).get("stopped_reason")
+    entry.finish(request_log.agent_outcome(record.get("status"), reason), reason)
 
 
 async def _run_agent_now(run_id: str, req: AgentRunRequest) -> None:
@@ -279,6 +342,12 @@ async def _run_agent_now(run_id: str, req: AgentRunRequest) -> None:
             status="error",
         )
         return
+    entry = request_log.current()
+    if entry:
+        entry.source_chars = result.source_chars
+        entry.returned_chars = len(result.final_answer)
+        if result.verification.get("method") == "script":
+            entry.handled_by = "script"
     try:
         warnings = []
         unverified = result.stopped_reason in config.UNVERIFIED_STOP_REASONS
@@ -360,8 +429,9 @@ async def _run_agent_now(run_id: str, req: AgentRunRequest) -> None:
                 status=response_payload["status"],
             )
 
-        if not unverified:  # the record above is indexed without its answer
-            asyncio.create_task(supabase_vector.store_artifact(written))
+        # The record is the run's one copy in memory; its Markdown report stays on disk.
+        if run_id in _forgotten_runs:
+            await supabase_vector.forget_run(run_id)
         metrics.record_agent_run(
             kind="agents/run",
             duration_ms=(time.monotonic() - started) * 1000,
@@ -388,7 +458,7 @@ async def _run_agent_now(run_id: str, req: AgentRunRequest) -> None:
 
 
 @router.post("/agents/run", response_model=AgentRunResponse)
-async def agents_run(req: AgentRunRequest, background_tasks: BackgroundTasks):
+async def agents_run(req: AgentRunRequest, background_tasks: BackgroundTasks, request: Request):
     """
     Delegate any task to the local junior agent.
 
@@ -411,7 +481,7 @@ async def agents_run(req: AgentRunRequest, background_tasks: BackgroundTasks):
         request=req.model_dump(),
     )
     run_id = pending["event_id"]
-    background_tasks.add_task(_run_agent_background, run_id, req)
+    background_tasks.add_task(_run_agent_background, run_id, req, caller(request))
 
     log.debug("POST /agents/run queued run_id=%s task_len=%d", run_id, len(req.task))
     return AgentRunResponse(
@@ -457,8 +527,11 @@ async def _run_issue_audit_background(
     req: IssueAuditRequest,
     scoped_paths: list[str],
     task: str,
+    who: dict | None = None,
 ) -> None:
     """Background worker for /agents/issue-auditor/run. Overwrites the pending record when done."""
+    entry = _start_run_log(run_id, "audit_issue", req.model_dump(), who)
+    entry.handled_by = "model"
     started = time.monotonic()
     try:
         result = await build_context(
@@ -505,6 +578,7 @@ async def _run_issue_audit_background(
             "suggested_files": result["suggested_files"],
             "warnings":        warnings,
         }
+        entry.returned_chars = len(json.dumps(response_payload, default=str))
         artifacts = artifact_store.write_record(
             event_id=run_id,
             tool="agents/issue-auditor",
@@ -551,10 +625,12 @@ async def _run_issue_audit_background(
                       "suggested_files": [], "warnings": ["background task failed — check logs"]},
             status="error",
         )
+        run_status = "error"
+    entry.finish(request_log.agent_outcome(run_status, None))
 
 
 @router.post("/agents/issue-auditor/run", response_model=IssueAuditResponse)
-async def issue_auditor(req: IssueAuditRequest, background_tasks: BackgroundTasks):
+async def issue_auditor(req: IssueAuditRequest, background_tasks: BackgroundTasks, request: Request):
     """
     Agentified issue audit workflow — returns immediately with run_id and status "running".
 
@@ -580,7 +656,7 @@ async def issue_auditor(req: IssueAuditRequest, background_tasks: BackgroundTask
         request=req.model_dump(),
     )
     run_id = pending["event_id"]
-    background_tasks.add_task(_run_issue_audit_background, run_id, req, scoped_paths, task)
+    background_tasks.add_task(_run_issue_audit_background, run_id, req, scoped_paths, task, caller(request))
 
     log.debug("POST /agents/issue-auditor/run queued run_id=%s", run_id)
     return IssueAuditResponse(

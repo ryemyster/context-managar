@@ -13,7 +13,8 @@ DELEGATION_RULE = (
     "behavior, with its path when known. Split a multi-part question into separate "
     "calls and send them one at a time, because runs share one local model. Check "
     "each answer against the cited source before relying on it. Treat an answer "
-    "marked [NOT VERIFIED as a lead, not a fact."
+    "marked [NOT VERIFIED as a lead, not a fact. When your work is finished, call close_runs "
+    "with the run ids you made: keep, done or wrong."
 )
 
 
@@ -47,6 +48,9 @@ def get_usage_guide(
         "- **Script Answers**: Two kinds of `investigate_codebase` question are answered by a script, without the "
         "model: which names in a document are missing from a folder (give both paths), and where one exact name is "
         "used. The result has `verification.method: script`. Name `tools` in the request to use the agent instead.\n"
+        "- **Closing Runs**: `close_runs` (`POST /agents/run/close`) takes run ids and a verdict each. `keep` stays in "
+        "shared memory and is never purged, `done` is deleted from it, and `wrong` is deleted and counted on the "
+        "dashboard. Close only runs you made. Diff reviews are not saved to memory, so they need no closing.\n"
         "- **Path Contract**: Every repository path must be relative to `REPO_ROOT` and prefixed with `owner/repo` "
         "(e.g., `ryemyster/context-manager/context-engine/app`). Never pass bare paths (`.`, `/`, or `src`).\n"
         "- **Required Evidence**: When a delegation must inspect specific source files, pass their exact paths in "
@@ -96,6 +100,7 @@ def get_usage_guide(
         f"| `/healthcheck`, `/setup` | Interactive | — | Always fast |\n"
         "| `/health`, `/stats` | Interactive | 90s | Dependency probes and rolling operational metrics |\n"
         "| `/store-context-note` | Interactive | 90s | Durable curated note write plus immediate indexing |\n"
+        "| `/agents/run/close` | Interactive | 90s | Keep, forget or mark wrong up to 50 finished runs by id |\n"
         "| `/vector-search` | Interactive | 90s | Semantic index lookup |\n"
         f"| `/scan`, `/find`, `/routes`, `/dependencies`, `/summarize` | Interactive | {ollama_timeout}s | Codebase metadata & snippet extraction |\n"
         f"| `/context`, `/draft`, `/scaffold` | Interactive | {ollama_timeout}s | Code and context generation |\n"

@@ -16,10 +16,13 @@ import asyncio
 import hashlib
 import json
 import time
+from collections import Counter
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 import httpx
 from . import config
+from .archive_policy import NOT_KEPT, THROWAWAY, path_filter
 from .logger import log
 from .metrics import metrics
 from .inference import inference
@@ -28,6 +31,7 @@ from .utils import chunk_text
 _client: httpx.AsyncClient | None = None
 _vector_ready = False                # stays True once a check has succeeded
 _vector_checked_at: float | None = None
+_check_lock = asyncio.Lock()
 _RECHECK_AFTER_S = 60.0              # how long a failed check is trusted
 _BATCH_SIZE = 32                     # chunks per embedding call and per upsert
 
@@ -59,8 +63,16 @@ async def is_available() -> bool:
 
     Success is cached for the life of the process. A failure is retried after
     _RECHECK_AFTER_S, so a network blip at startup does not turn vectors off
-    until the next restart.
+    until the next restart. Callers that arrive during a check wait for its
+    result instead of being told the database is down.
     """
+    if _vector_ready:
+        return True
+    async with _check_lock:
+        return await _check_available()
+
+
+async def _check_available() -> bool:
     global _vector_ready, _vector_checked_at
     if _vector_ready:
         return True
@@ -296,6 +308,124 @@ async def search_memory(
     return sorted(current + past, key=lambda row: row["similarity"], reverse=True)[:limit]
 
 
+# These counts take several requests each, so they are reused for an hour.
+_COUNTS_TTL_S = 3600.0
+PURGE_AGES = (30, 90)                # days; the ages the dashboard counts
+_throwaway: tuple[float, list[dict[str, Any]]] | None = None
+_PAGE = 1000                         # PostgREST returns at most this many rows
+_projects: tuple[float, list[dict[str, Any]]] | None = None
+
+
+def _total(response: httpx.Response) -> int | None:
+    """Row count from a Content-Range header such as "0-0/5457"."""
+    total = response.headers.get("content-range", "").rpartition("/")[2]
+    return int(total) if total.isdigit() else None
+
+
+async def _table_stats(client: httpx.AsyncClient, table: str) -> dict[str, Any]:
+    response = await client.get(
+        f"/rest/v1/{table}", params={"select": "created_at", "order": "created_at.desc", "limit": "1"},
+        headers={**_headers(), "Prefer": "count=exact"},
+    )
+    response.raise_for_status()
+    rows = response.json()
+    return {"table": table, "rows": _total(response), "newest": rows[0]["created_at"] if rows else None}
+
+
+async def count_rows(client: httpx.AsyncClient, table: str, **filters: str) -> int:
+    response = await client.get(
+        f"/rest/v1/{table}", params={"select": "id", "limit": "1", **filters},
+        headers={**_headers(), "Prefer": "count=exact"},
+    )
+    response.raise_for_status()
+    return _total(response) or 0
+
+
+def days_ago(days: int) -> str:
+    return (datetime.now(timezone.utc) - timedelta(days=days)).strftime("%Y-%m-%dT%H:%M:%S")
+
+
+async def _throwaway_counts(client: httpx.AsyncClient) -> list[dict[str, Any]]:
+    """Rows per throwaway kind in the archive, and how many are older than each age."""
+    global _throwaway
+    if _throwaway and time.monotonic() - _throwaway[0] < _COUNTS_TTL_S:
+        return _throwaway[1]
+    table = config.SUPABASE_ARCHIVE_TABLE
+    result = [
+        {
+            "kind": kind,
+            "rows": await count_rows(client, table, **{"or": path_filter((kind,)), **NOT_KEPT}),
+            "older": {
+                str(days): await count_rows(client, table, **{"or": path_filter((kind,)), "created_at": f"lt.{days_ago(days)}", **NOT_KEPT})
+                for days in PURGE_AGES
+            },
+        } for kind in THROWAWAY
+    ]
+    _throwaway = (time.monotonic(), result)
+    return result
+
+
+def _project_of(path: str) -> str:
+    if "://" in path:
+        return path.partition("://")[0].replace("_", " ")   # context_note://... -> "context note"
+    parts = path.split("/")
+    return "/".join(parts[:2]) if len(parts) > 2 and parts[0] else "other"
+
+
+async def _project_counts(client: httpx.AsyncClient) -> list[dict[str, Any]]:
+    global _projects
+    if _projects and time.monotonic() - _projects[0] < _COUNTS_TTL_S:
+        return _projects[1]
+    counts: Counter[str] = Counter()
+    offset = 0
+    while True:
+        response = await client.get(
+            f"/rest/v1/{config.SUPABASE_VECTOR_TABLE}",
+            params={"select": "path", "order": "id", "limit": str(_PAGE), "offset": str(offset)}, headers=_headers(),
+        )
+        response.raise_for_status()
+        rows = response.json()
+        counts.update(_project_of(row["path"]) for row in rows)
+        if len(rows) < _PAGE:
+            break
+        offset += _PAGE
+    result = [{"name": name, "rows": count} for name, count in counts.most_common(12)]
+    _projects = (time.monotonic(), result)
+    return result
+
+
+async def _storage(client: httpx.AsyncClient) -> dict[str, Any]:
+    """Sizes from context_engine_storage(); {} until that migration has been applied."""
+    response = await client.post("/rest/v1/rpc/context_engine_storage", json={}, headers=_headers())
+    if not response.is_success:
+        log.debug("supabase storage sizes unavailable status=%d", response.status_code)
+        return {}
+    return response.json() or {}
+
+
+async def database_stats() -> dict[str, Any] | None:
+    """Rows, newest entry and size per table, and chunks per project. None when unavailable. Read-only."""
+    client = get_client()
+    if client is None:
+        return None
+    try:
+        code, archive, storage = await asyncio.gather(
+            _table_stats(client, config.SUPABASE_VECTOR_TABLE), _table_stats(client, config.SUPABASE_ARCHIVE_TABLE),
+            _storage(client))
+        for stats in (code, archive):
+            stats["rows_last_7_days"] = await count_rows(client, stats["table"], created_at=f"gte.{days_ago(7)}")
+        archive["throwaway"] = await _throwaway_counts(client)
+        for stats in (code, archive):
+            stats.update(storage.get("tables", {}).get(stats["table"], {}))
+        return {
+            "code": code, "archive": archive, "projects": await _project_counts(client),
+            "database_bytes": storage.get("database_bytes"),
+        }
+    except Exception as exc:
+        log.warning("supabase database_stats failed: %s", exc)
+        return None
+
+
 async def vector_row_count() -> int | None:
     client = get_client()
     if client is None:
@@ -354,6 +484,36 @@ async def store_artifact(file_path: str) -> None:
         log.debug("store_artifact done path=%s chunks=%d", path.name, len(chunks))
     except Exception as e:
         log.warning("store_artifact failed path=%s: %s", file_path, e)
+
+
+def _run_filter(run_id: str) -> dict[str, str]:
+    return {"path": f"eq.agent_run://agents/run/{run_id}"}
+
+
+async def forget_run(run_id: str) -> int | None:
+    """Delete one agent run from the archive. Returns rows deleted, or None when it failed."""
+    response = await _table_request(
+        "supabase_forget_run", "DELETE", config.SUPABASE_ARCHIVE_TABLE,
+        prefer="return=minimal,count=exact", params=_run_filter(run_id),
+    )
+    return None if response is None else _total(response) or 0
+
+
+async def keep_run(run_id: str) -> int | None:
+    """Mark one agent run so the purge leaves it. Returns rows marked, or None when it failed."""
+    table = config.SUPABASE_ARCHIVE_TABLE
+    found = await _table_request(
+        "supabase_keep_run", "GET", table, params={**_run_filter(run_id), "select": "metadata", "limit": "1"})
+    if found is None:
+        return None
+    rows = found.json()
+    if not rows:
+        return 0
+    marked = await _table_request(
+        "supabase_keep_run", "PATCH", table, prefer="return=minimal,count=exact",
+        params=_run_filter(run_id), json={"metadata": {**(rows[0]["metadata"] or {}), "keep": True}},
+    )
+    return None if marked is None else _total(marked) or 0
 
 
 async def store_artifact_record(record_path: str, *, source_type: str = "artifact") -> list[str]:

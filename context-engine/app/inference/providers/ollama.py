@@ -2,7 +2,7 @@
 
 import httpx
 
-from ... import config as app_config
+from ... import config as app_config, model_usage
 from ...logger import log
 from ._http import raise_with_detail as _raise_with_detail
 from ..models import (
@@ -11,6 +11,18 @@ from ..models import (
     EmbeddingRequest,
     GenerationRequest,
 )
+
+
+def _report_usage(body: dict) -> None:
+    def ms(key: str) -> float | None:   # Ollama reports nanoseconds
+        return body[key] / 1e6 if isinstance(body.get(key), (int, float)) else None
+
+    model_usage.report(model_usage.Usage(
+        tokens_in=body.get("prompt_eval_count"),
+        tokens_out=body.get("eval_count"),
+        output_ms=ms("eval_duration"),
+        load_ms=ms("load_duration"),
+    ))
 
 
 class OllamaProvider:
@@ -49,7 +61,9 @@ class OllamaProvider:
             timeout=request.timeout,
         )
         _raise_with_detail(response)
-        return response.json().get("response", "").strip()
+        body = response.json()
+        _report_usage(body)
+        return body.get("response", "").strip()
 
     async def chat(self, request: ChatRequest) -> dict:
         payload = {
@@ -75,7 +89,9 @@ class OllamaProvider:
             timeout=request.timeout,
         )
         _raise_with_detail(response)
-        return response.json().get("message", {})
+        body = response.json()
+        _report_usage(body)
+        return body.get("message", {})
 
     async def embed(self, request: EmbeddingRequest) -> list[float] | None:
         response = await self.get_client().post(
