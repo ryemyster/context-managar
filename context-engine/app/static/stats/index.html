@@ -89,7 +89,10 @@
         <button class="btn chip" id="request-chip" type="button" hidden></button>
         <span class="sub" id="request-count"></span>
       </div>
-      <div class="card"><div class="table-wrap" id="request-table"></div></div>
+      <div class="card">
+        <p class="desc">A request appears here within about 30 seconds of finishing. Requests still running are not listed; the Agent tab shows whether it is working.</p>
+        <div class="table-wrap" id="request-table"></div>
+      </div>
     </section>
 
     <section role="tabpanel" id="panel-agent" aria-labelledby="tab-agent" hidden>
@@ -175,7 +178,7 @@
         </div>
         <div class="card span-6">
           <h2>What's in the search table</h2>
-          <p class="desc">Chunks per project, counted once an hour.</p>
+          <p class="desc">Chunks per project. Counted about once an hour.</p>
           <div id="projects"></div>
         </div>
         <div class="card span-6">

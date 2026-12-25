@@ -71,6 +71,8 @@ function bytes(v) {
   return (v >= 100 || i === 0 ? v.toFixed(0) : v.toFixed(1)) + " " + units[i];
 }
 const percent = (v, digits = 0) => (missing(v) ? DASH : (v * 100).toFixed(digits) + "%");
+// "every minute", "every 15 minutes"
+const every = (seconds) => { const min = Math.round(seconds / 60); return min <= 1 ? "every minute" : min === 60 ? "every hour" : `every ${min} minutes`; };
 const plural = (n, word) => `${compact(n)} ${word}${n === 1 ? "" : "s"}`;
 function ago(ts) {
   if (!ts) return "never";
@@ -320,7 +322,7 @@ function renderOverview() {
     tile("Typical time to answer", time(s.question_p50_ms), "Code questions", { change: delta(s.question_p50_ms, p && p.question_p50_ms, "down") }),
     tile("Answered by script", percent(s.script_rate), s.logged_questions ? `${s.script_answers} of ${plural(s.logged_questions, "code question")}, no model needed` : recording(), { change: delta(s.script_rate, p && p.script_rate, "up", "points") }),
     tile("Requests that failed", percent(s.failed_rate, 1), plural(s.outcomes.failed, "request"), { change: delta(s.failed_rate, p && p.failed_rate, "down", "points") }),
-    tile("Uptime", rates.length ? Math.min(...rates).toFixed(2) + "%" : DASH, "The lower of the two services"));
+    tile("Uptime", rates.length ? Math.min(...rates).toFixed(2) + "%" : DASH, `The lower of the two services, checked ${every(state.overview.poll.interval_s)}`));
   const sum = (names) => trend.map((b) => names.reduce((n, name) => n + b.outcomes[name], 0));
   columns("chart-requests", trend, [
     { name: "Answered", color: "blue", outcome: "verified+completed", values: sum(["verified", "completed"]) },
@@ -654,20 +656,20 @@ function serviceLevel(probe) { return !probe ? ["neutral", "Not checked yet"] : 
 function renderSystem() {
   const { health, storage, stuck_runs, poll } = state.overview, { uptime, indexing, vector_rows } = state.series;
   const service = (label, key) => tile(label, status(...serviceLevel(health[key])),
-    (missing(uptime[key].uptime_pct) ? "" : uptime[key].uptime_pct.toFixed(2) + "% uptime, ") + "checked " + ago(health[key] && health[key].checked_at));
+    (missing(uptime[key].uptime_pct) ? "" : uptime[key].uptime_pct.toFixed(2) + "% uptime. ") + `Checked ${every(poll.interval_s)}, last ${ago(health[key] && health[key].checked_at)}`);
   const limit = storage.artifacts_max_mb * 1048576;
   fill("system-tiles", service("REST service", "rest"), service("MCP service", "mcp"),
     tile("Unfinished runs", compact(stuck_runs.length), "Started over an hour ago, never ended"),
     tile("Disk free", bytes(storage.disk.free_bytes), storage.disk.total_bytes ? "of " + bytes(storage.disk.total_bytes) : ""));
   const deep = health.rest_deep, parts = Object.entries((deep && deep.detail && deep.detail.components) || {});
-  $("components-desc").textContent = deep ? `Full check ${ago(deep.checked_at)}, every ${Math.round(poll.deep_interval_s / 60)} minutes.` : "Waiting for the first full check.";
+  $("components-desc").textContent = deep ? `Checked ${every(poll.deep_interval_s)}, last ${ago(deep.checked_at)}.` : "Waiting for the first full check.";
   fill("components", table(["Connection", "Status", "Model", "#Response"], parts.map(([name, part]) =>
     [COMPONENTS[name] || name, status(part.ok ? "good" : "critical", part.ok ? "Connected" : "Failing"), part.model || DASH, time(part.latency_ms)]), deep ? "The full check failed." : "No check yet."));
   fill("clients", table(["Agent", "Last request", "#Requests", "#Problems"], state.series.clients.map((c) =>
     [c.name === "unknown" ? "Scripts and tools without a name" : c.name, ago(c.last_ts), compact(c.requests), compact(c.problems)]), "No requests with a recorded sender in this period. " + recording() + "."));
   const database = deep && deep.detail && deep.detail.database;
   const newest = (t) => (t.newest ? ago(Date.parse(t.newest.replace(" ", "T") + (/[Z+]/.test(t.newest.slice(10)) ? "" : "Z")) / 1000) : DASH);
-  $("database-desc").textContent = "Supabase, the cloud database used for search. " + (deep ? `Counted ${ago(deep.checked_at)}.` : "")
+  $("database-desc").textContent = "Supabase, the cloud database used for search. " + (deep ? `Counted ${every(poll.deep_interval_s)}, last ${ago(deep.checked_at)}.` : "")
    ;
   fill("database", table(["Table", "~Holds", "#Rows", "#Data", "#Search index", "Newest row", "Status"], database ? [["code", "Code and curated notes, used by every search"], ["archive", "Past agent runs and reports, used as the agent's memory"]]
     .map(([key, holds]) => [database[key].table, holds, compact(database[key].rows), bytes(database[key].data_bytes), bytes(database[key].index_bytes), newest(database[key]), status("good", "Readable")]) : [],
@@ -682,7 +684,7 @@ function renderSystem() {
       el("div", { class: "sub", text: (missing(room.growth_bytes_per_day) ? "" : `Grew about ${bytes(room.growth_bytes_per_day)} a day over the last week.${left}${spare} `) + "Warns at 80%. The limit is SUPABASE_DB_LIMIT_MB." }));
   } else fill("database-meter");
   const kinds = (room && room.throwaway) || [];
-  $("purge-desc").textContent = "Throwaway rows can be cleared. Curated notes, issue audits, project files and runs an agent marked keep are always kept.";
+  $("purge-desc").textContent = "Throwaway rows can be cleared. Curated notes, issue audits, project files and runs an agent marked keep are always kept. Counted about once an hour.";
   fill("purge", table(["Kind", "#Rows", "#Over 30 days", "#Over 90 days", "#Space (estimate)"], [
     ...kinds.map((k) => [k.kind, compact(k.rows), compact(k.older["30"]), compact(k.older["90"]), bytes(k.bytes)]),
     ...(kinds.length ? [["Always kept", compact(room.kept_rows), DASH, DASH, DASH]] : [])], "Counts arrive with the next full check."),
@@ -710,7 +712,7 @@ function render() {
   const { health } = state.overview;
   const down = ["rest", "mcp", "rest_deep"].filter((t) => health[t] && !health[t].ok);
   fill("service-status", !health.rest ? status("neutral", "Not checked yet") : down.length ? status("critical", down.includes("rest") || down.includes("mcp") ? "A service is down" : "A dependency is failing") : status("good", "All services up"));
-  $("subtitle").textContent = "Updated " + new Date(state.series.generated_at * 1000).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+  $("subtitle").textContent = "Updated " + new Date(state.series.generated_at * 1000).toLocaleTimeString([], { hour: "numeric", minute: "2-digit", second: "2-digit" }) + `, refreshes every ${REFRESH_MS / 1000} seconds`;
   RENDER[state.tab]();   // charts measure their width, so only the visible tab is drawn
 }
 
