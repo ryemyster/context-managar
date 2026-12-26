@@ -32,3 +32,11 @@ def _no_live_context_probe(request, monkeypatch):
 
     monkeypatch.setattr(OllamaProvider, "loaded_context", _unknown)
     yield
+
+
+@pytest.fixture(autouse=True)
+def _own_keyword_index(tmp_path, monkeypatch):
+    """No test may write to the real word index."""
+    from app import config
+
+    monkeypatch.setattr(config, "KEYWORD_INDEX_PATH", tmp_path / "keyword-index" / "words.sqlite3")

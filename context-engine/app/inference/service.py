@@ -81,6 +81,10 @@ class InferenceService:
         self._context_limits: dict[str, int] = {}
         self._generation_slots = asyncio.Semaphore(app_config.INFERENCE_GENERATION_CONCURRENCY)
 
+    def busy(self) -> bool:
+        """True while a generation runs or waits, so background work can hold back."""
+        return self._generation_slots.locked()
+
     @asynccontextmanager
     async def _generation_slot(self, role: str):
         """Hold one generation slot. Time spent waiting for it is logged and is

@@ -16,7 +16,7 @@ from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
 
-from . import artifact_store, config
+from . import artifact_store, auto_index, config
 from .inference import inference
 from .logger import log
 from .middleware import AuthMiddleware, RequestLogMiddleware
@@ -49,8 +49,10 @@ async def lifespan(app: FastAPI):
     interrupted = await asyncio.to_thread(artifact_store.close_interrupted_runs)
     if interrupted:
         log.warning("closed %d run(s) left unfinished by the last shutdown", interrupted)
+    indexing = asyncio.create_task(auto_index.run_forever())
     log.info("context-engine ready on :8088")
     yield
+    indexing.cancel()
     log.info("context-engine shutting down")
 
 

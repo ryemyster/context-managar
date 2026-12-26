@@ -17,6 +17,7 @@ from pathlib import Path
 
 from . import config, request_log
 from . import tool_registry
+from .clarify import ask_back
 from .direct_answers import DirectAnswer, answer_directly
 from .first_reads import choose_reads
 from .inference import (
@@ -43,6 +44,8 @@ _BASE_SYSTEM_PROMPT = (
     f"Repository root: {config.REPO_ROOT}"
 )
 
+_MAX_NOTHING_NEW = 3   # useless tool calls in a row before the agent has to answer
+
 
 @dataclass
 class AgentResult:
@@ -50,7 +53,7 @@ class AgentResult:
     iterations: int
     tool_calls_made: list[dict] = field(default_factory=list)
     # "final_answer" | "max_iterations" | "timeout" | "model_error" | "coverage_incomplete"
-    # | "verification_failed" | "verification_unavailable"
+    # | "verification_failed" | "verification_unavailable" | "needs_detail"
     stopped_reason: str = "final_answer"
     message_history: list[dict] = field(default_factory=list)
     memory_context_used: bool = False
@@ -416,6 +419,15 @@ async def run_agent(
         direct = await asyncio.to_thread(answer_directly, task, required_paths)
         if direct:
             return _direct_result(direct, required_paths or [])
+    if not tools and not system_prompt:
+        try:
+            missing = await asyncio.to_thread(ask_back, task, required_paths)
+        except Exception as exc:   # when in doubt, let the agent try
+            log.warning("agent_runner clarify failed: %s", exc)
+            missing = ""
+        if missing:
+            log.info("agent_runner asked for detail instead of running")
+            return AgentResult(final_answer=missing, iterations=0, stopped_reason="needs_detail", source_chars=0)
 
     tool_defs = tool_registry.get_tool_definitions(available_tools)
     system    = _build_system_prompt(tool_defs, system_prompt)
@@ -598,6 +610,8 @@ async def _execute_loop(
     stopped_reason = "max_iterations"
     iterations_done = 0
     skipped_repeats = 0
+    seen_results = {str(call.get("evidence") or "") for call in prior_calls or []}
+    nothing_new = 0   # tool calls in a row that failed or returned what was already known
 
     async def synthesize() -> str:
         return await _answer_from_current_evidence(
@@ -618,7 +632,8 @@ async def _execute_loop(
         call_timeout = min(config.OLLAMA_AGENT_CALL_TIMEOUT, remaining)
 
         has_tool_evidence = any(msg.get("role") == "tool" for msg in messages)
-        if tool_defs and has_tool_evidence and i == max_iter - 1:
+        # Out of steps, or going in circles: answer from what there is.
+        if tool_defs and has_tool_evidence and (i == max_iter - 1 or nothing_new >= _MAX_NOTHING_NEW):
             synthesized_answer = await synthesize()
             if synthesized_answer:
                 final_answer = synthesized_answer
@@ -907,6 +922,8 @@ async def _execute_loop(
                     pass
 
             serialized = _serialize_tool_result(result)
+            nothing_new = nothing_new + 1 if serialized.startswith("[") or serialized in seen_results else 0
+            seen_results.add(serialized)
             entry = request_log.current()
             if entry:
                 entry.add_tool_call(name, arguments, serialized, tool_ms, result.ok)

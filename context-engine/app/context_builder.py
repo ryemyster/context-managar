@@ -25,7 +25,7 @@ from . import config, request_log
 from .repo_reader import walk_repo, read_file, rel_path, safe_resolve, build_snippet_block
 from .logger import log
 from .search_worker import find_in_repo
-from . import supabase_vector
+from . import hybrid_search, supabase_vector
 from .inference import inference
 
 def _string_list(max_items: int) -> dict:
@@ -267,7 +267,7 @@ async def build_context(
         embed_query = f"{task} {' '.join(focus)}"
         embedding = await inference.embed(embed_query)
         if embedding:
-            raw_hits = await supabase_vector.search(embedding, limit=16)
+            raw_hits = await hybrid_search.search(embed_query, embedding, limit=16)
             for hit in raw_hits:
                 hit_path = hit.get("path", "")
                 scoped_hit = _existing_scoped_path(hit_path, scoped_prefixes)

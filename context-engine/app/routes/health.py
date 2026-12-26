@@ -8,7 +8,7 @@ from datetime import datetime, timezone
 from urllib.parse import urlsplit
 import httpx as _httpx
 from fastapi import APIRouter, HTTPException, Request, Response as _Resp
-from .. import config, supabase_vector
+from .. import auto_index, config, supabase_vector
 from ..inference import inference
 from ..logger import TRACE, log
 from ..metrics import HEALTH_PROBE_TTL_S, metrics
@@ -216,6 +216,7 @@ async def health():
         "supabase":               supabase_ok,
         "vector_ready":           vector_ok,
         "vector_row_count":       vector_rows,
+        "indexed_projects":       auto_index.projects(),
         "supabase_url":           config.SUPABASE_URL or "not configured",
         "vector_table":           config.SUPABASE_VECTOR_TABLE,
         "database":               database,
