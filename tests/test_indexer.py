@@ -209,3 +209,18 @@ async def test_worktree_copies_of_a_project_are_not_indexed(db):
     (copy / "f000.py").write_text("value = 0\n")
     result = await indexer.run(["owner/my_app"])
     assert result["files"] == 130 and not any("worktrees" in path for path in db.paths())
+
+
+@pytest.mark.asyncio
+async def test_large_json_is_left_out_and_its_old_rows_are_archived(db):
+    await indexer.run(["owner/my_app"])
+    big, small = db.project / "observed.json", db.project / "package.json"
+    big.write_text("[" + "1," * indexer.MAX_JSON_CHARS + "1]")
+    small.write_text('{"name": "my_app"}')
+    db.add("code", "owner/my_app/observed.json", "[1,1")   # stored before this rule existed
+    result = await indexer.run(["owner/my_app"])
+    assert (result["files"], result["data_files_skipped"]) == (131, 1)
+    assert result["data_files"] == ["owner/my_app/observed.json"]
+    assert "owner/my_app/package.json" in db.paths()
+    assert "owner/my_app/observed.json" not in db.paths()
+    assert db.paths("archive") == {"owner/my_app/observed.json"}

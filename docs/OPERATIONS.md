@@ -84,7 +84,9 @@ bash scripts/index.sh owner/repo
 ```
 
 `/index` covers every file under a path and only embeds what changed. Files that are gone
-from disk leave the search table; their rows move to the archive. A run that would take
+from disk leave the search table; their rows move to the archive. JSON files over 20,000
+characters are left out, because they are nearly always test data or lock files; the
+report lists them. A run that would take
 the database past 80% of `SUPABASE_DB_LIMIT_MB` is refused before anything changes.
 Nothing re-indexes on its own yet.
 
