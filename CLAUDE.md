@@ -33,6 +33,9 @@ context-engine/
     stats_collector.py — dashboard aggregation (metrics DB + artifact store)
     request_log.py     — one row per request: who asked, who answered, result, tokens
     indexer.py         — /index: plan, space check, store changes, retire deleted files
+    auto_index.py      — re-indexes listed projects when their files change
+    keyword_index.py   — local word search (SQLite FTS5) over the indexed chunks and notes
+    hybrid_search.py   — merges search by meaning and by words for /vector-search and /context
     archive_policy.py  — which archive rows may be purged; everything else is kept
     model_usage.py     — token counts the model server reported for the last call
     static/stats/      — dashboard page, script and styles (no external assets)

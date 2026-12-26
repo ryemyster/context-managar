@@ -4,7 +4,7 @@ vector.py — vector search and indexing routes.
 
 import time
 from fastapi import APIRouter
-from .. import indexer, supabase_vector
+from .. import auto_index, hybrid_search, indexer, supabase_vector
 from .. import markdown_writer as mw
 from ..inference import inference
 from ..logger import log
@@ -19,52 +19,29 @@ router = APIRouter()
 @router.post("/vector-search")
 async def vector_search(req: VectorSearchRequest):
     """
-    Semantic vector search via Supabase pgvector.
-    Embeds query using nomic-embed-text, searches existing index.
+    Search indexed code and notes by meaning (Supabase pgvector) and by words
+    (local index), merged into one list with one result per file. repo limits it
+    to one owner/repo.
     Degrades gracefully if vectors not available.
     Writes: /output/vector-{slug}.md
     """
     t0 = time.monotonic()
     log.debug("POST /vector-search query=%r limit=%d", req.query, req.limit)
     detail, max_results, max_chars = limits_for(req)
-    available = await supabase_vector.is_available()
-
-    if not available:
-        log.debug("POST /vector-search skipped — vector store not available")
-        full_payload = {
-            "query":      req.query,
-            "matches":    [],
-            "written_to": "",
-            "available":  False,
-        }
-        return shaped_response(
-            detail=detail,
-            results=[],
-            full_payload=full_payload,
-            max_results=max_results,
-            max_chars=max_chars,
-            available=False,
-        )
-
-    embedding = await inference.embed(req.query)
+    embedding = await inference.embed(req.query) if await supabase_vector.is_available() else None
+    matches = await hybrid_search.search(
+        req.query, embedding, limit=max_results + 1, threshold=req.threshold, repo=req.repo)
     if embedding is None:
-        log.warning("POST /vector-search embed failed query=%r", req.query)
-        full_payload = {
-            "query":      req.query,
-            "matches":    [],
-            "written_to": "",
-            "available":  False,
-        }
-        return shaped_response(
-            detail=detail,
-            results=[],
-            full_payload=full_payload,
-            max_results=max_results,
-            max_chars=max_chars,
-            available=False,
-        )
-
-    matches  = await supabase_vector.search(embedding, limit=max_results + 1, threshold=req.threshold)
+        log.warning("POST /vector-search used words only: the vector store or embeddings are unavailable")
+        if not matches:
+            return shaped_response(
+                detail=detail,
+                results=[],
+                full_payload={"query": req.query, "matches": [], "written_to": "", "available": False},
+                max_results=max_results,
+                max_chars=max_chars,
+                available=False,
+            )
     written  = mw.write_vector_results(req.query, matches)
 
     log.debug("POST /vector-search done matches=%d dur=%.2fs", len(matches), time.monotonic() - t0)
@@ -121,6 +98,9 @@ async def index(req: IndexRequest):
             "written_to": "",
         }
 
-    result = await indexer.run(req.paths, force=req.force, dry_run=req.dry_run)
+    if req.dry_run:
+        result = await indexer.run(req.paths, dry_run=True, force=req.force)
+    else:
+        result = await auto_index.index(req.paths, force=req.force)
     written = mw.write_index_report(req.paths, result)
     return {"paths": req.paths, "available": True, **result, "written_to": written}

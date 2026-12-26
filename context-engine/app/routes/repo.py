@@ -6,7 +6,7 @@ import time
 import asyncio
 from pathlib import Path
 from fastapi import APIRouter, HTTPException, Body
-from .. import artifact_store, config, request_log, supabase_vector
+from .. import artifact_store, config, keyword_index, request_log, supabase_vector
 from .. import markdown_writer as mw
 from ..context_builder import build_context
 from ..dependency_mapper import map_dependencies
@@ -498,6 +498,11 @@ async def store_context_note(req: StoreContextNoteRequest):
         source_type="context_note",
     )
     retrieval_hints = _context_note_retrieval_hints(req, artifacts["event_id"])
+    try:
+        await asyncio.to_thread(
+            keyword_index.put_note, retrieval_hints["artifact_ref"], keyword_index.note_text(req.model_dump()), req.repo)
+    except Exception as exc:   # the note is saved; sync_notes adds it on the next round
+        log.warning("note not added to the keyword index: %s", exc)
     return {
         "artifact_id": artifacts["event_id"],
         "artifact_path": artifacts["markdown"] or artifacts["record"],

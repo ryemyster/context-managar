@@ -140,6 +140,10 @@ METRICS_PERSIST        = os.getenv("METRICS_PERSIST", "true").strip().lower() no
 METRICS_DB_PATH        = _resolve_outside_repo(
     os.getenv("METRICS_DB_PATH", str(default_metrics_db_path(OUTPUT_DIR))), REPO_ROOT, "METRICS_DB_PATH"
 )
+# Word search over the indexed chunks, and the list of projects kept up to date.
+KEYWORD_INDEX_PATH     = METRICS_DB_PATH.with_name("keyword-index.sqlite3")
+AUTO_INDEX_MINUTES     = float(os.getenv("AUTO_INDEX_MINUTES", "15"))   # how often indexed projects are checked for changes; 0 = never
+
 # The dashboard's request list shows the first 200 characters of each question.
 METRICS_STORE_TASK_TEXT = os.getenv("METRICS_STORE_TASK_TEXT", "true").strip().lower() not in {"0", "false", "no", "off"}
 METRICS_RETENTION_DAYS = int(os.getenv("METRICS_RETENTION_DAYS", "90"))   # 0 = keep forever

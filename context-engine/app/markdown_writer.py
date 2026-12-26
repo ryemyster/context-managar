@@ -384,8 +384,9 @@ def write_vector_results(query: str, matches: list[dict]) -> str:
     slug = re.sub(r"[^a-z0-9]+", "-", query.lower())[:40]
     lines = []
     for m in matches[:10]:
-        sim = m.get("similarity", 0)
-        lines.append(f"### `{m['path']}` (similarity: {sim:.2f})\n```\n{m.get('chunk', '')[:300]}\n```")
+        sim = m.get("similarity")
+        how = "matched by words" if sim is None else f"similarity: {sim:.2f}"
+        lines.append(f"### `{m['path']}` ({how})\n```\n{m.get('chunk', '')[:300]}\n```")
 
     content = f"""# Vector Search: `{query}`
 _Generated: {ts()}_

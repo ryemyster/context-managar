@@ -18,7 +18,7 @@ import os
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from . import config, supabase_vector
+from . import config, keyword_index, supabase_vector
 from .logger import log
 from .repo_reader import read_file, rel_path, safe_resolve, walk_repo
 from .utils import chunk_text
@@ -47,6 +47,7 @@ class Plan:
     data_files: list[str] = field(default_factory=list)           # JSON longer than MAX_JSON_CHARS
     gone: dict[str, list[str]] = field(default_factory=dict)      # deleted or data file -> its row ids
     bad_paths: list[str] = field(default_factory=list)
+    contents: dict[str, dict[str, list[str]]] = field(default_factory=dict)   # requested folder -> file -> chunks
 
 
 def _is_gone(path: str) -> bool:
@@ -103,6 +104,7 @@ async def make_plan(paths: list[str], force: bool) -> Plan | None:
         if stored is None:
             return None
         files = await asyncio.to_thread(_read_files, base, plan)
+        plan.contents[prefix] = files
         for path, chunks in files.items():
             if path in seen:
                 continue
@@ -183,6 +185,12 @@ async def run(paths: list[str], *, force: bool = False, dry_run: bool = False) -
                 result["errors"] += 1
                 result["removed_files"] = [name for name in result["removed_files"] if name != path]
                 result["files_removed"] -= 1
+        for prefix, files in plan.contents.items():
+            try:
+                await asyncio.to_thread(keyword_index.sync, prefix, files)
+            except Exception as exc:   # search by meaning still works without it
+                log.warning("keyword index not updated for %s: %s", prefix or "everything", exc)
+                result["errors"] += 1
         if force:
             result["skipped"] = skipped
         log.info("index done files=%d changed=%d indexed=%d removed_files=%d errors=%d",

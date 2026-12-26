@@ -365,9 +365,9 @@ TOOLS = [
     _schema(
         "vector_search",
         (
-            "ADVANCED DIRECT TOOL. Call the existing POST /vector-search workflow "
-            "for semantically similar indexed chunks. This is a retrieval primitive, "
-            "not a replacement for investigate_codebase."
+            "ADVANCED DIRECT TOOL. Find the files and notes about something, by meaning "
+            "and by words, one result per file. Set repo to search a single project. "
+            "This is a retrieval primitive, not a replacement for investigate_codebase."
         ),
         {
             "query": {"type": "string", "minLength": 1},
@@ -382,6 +382,10 @@ TOOLS = [
                 "minimum": 0,
                 "maximum": 1,
                 "default": 0.3,
+            },
+            "repo": {
+                "type": "string",
+                "description": "Optional owner/repo: only its files, and notes stored for it.",
             },
             "detail": DISCOVERY_DETAIL_SCHEMA,
             "max_results": DISCOVERY_LIMIT_SCHEMA,
