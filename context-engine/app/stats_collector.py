@@ -44,6 +44,7 @@ RANGES_S: dict[str, float | None] = {
 OUTCOMES = ("verified", "completed", "rejected", "incomplete", "failed")
 CHARS_PER_TOKEN = 4   # rough average for English and code; used only for the savings estimate
 COLD_LOAD_MS = 1000
+OTHER_MODELS_WARN_BYTES = 2_000_000_000   # a second model this large rarely fits beside ours
 DB_WARN_AT, DB_CRITICAL_AT, DB_WARN_DAYS = 0.8, 0.95, 30
 AGENT_TOOL = "investigate_codebase"
 SCRIPT_TOOLS = ("compare_names", "find_name")   # direct_answers.py
@@ -930,6 +931,11 @@ class StatsCollector:
         if deep and not deep["ok"] and health.get("rest", {}).get("ok"):
             broken = [part for part, check in ((deep["detail"] or {}).get("components") or {}).items() if not check["ok"]]
             add("critical", "A dependency is failing", ", ".join(broken) or "The full health check failed.", "system")
+        others = ((deep or {}).get("detail") or {}).get("other_models") or {}
+        if sum(others.values()) >= OTHER_MODELS_WARN_BYTES:
+            add("warning", "Another model is using this Mac's memory",
+                ", ".join(f"{name} ({size / 1e9:.1f} GB)" for name, size in others.items())
+                + ". Requests here get slow or time out while it runs.", "system")
         for run in self.stuck_runs(now)[:3]:
             hours = (now - run["started_at"]) / 3600
             add("warning", "An agent run never finished", f"{run['event_id']}, started {hours:.0f} hours ago.", "requests")

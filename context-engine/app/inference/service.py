@@ -22,6 +22,7 @@ from .provider import InferenceProvider
 _CHARS_PER_TOKEN = 3.5
 _TEMPLATE_TOKENS = 256      # chat template, role markers, response priming
 _MIN_PROMPT_CHARS = 1500
+PINNED = "pinned"           # marks messages that stay in view when history is trimmed; never sent to a model
 _TRIM_TO = 0.6              # share of the history budget kept after an overflow
 _CONTEXT_OVERFLOW = re.compile(
     r"request \((\d+) tokens\) exceeds the available context size \((\d+) tokens\)"
@@ -608,6 +609,20 @@ class InferenceService:
     async def loaded_embedding_models(self) -> list[str]:
         return await self.embedding_provider.loaded_models()
 
+    async def other_loaded_models(self) -> dict[str, int]:
+        """Loaded models that are not this engine's, with their size in bytes.
+
+        They share the memory. When both do not fit, every call here gets slow or times out.
+        """
+        probe = getattr(self.generation_provider, "loaded_model_sizes", None)
+        if probe is None:
+            return {}
+        settings = self.settings
+        ours = {settings.fast_model, settings.reasoning_model, settings.agent_model, settings.selection_model,
+                settings.verification_model, settings.embedding_model}
+        ours |= {f"{name}:latest" for name in ours}
+        return {name: size for name, size in (await probe()).items() if name not in ours}
+
     @staticmethod
     def parse_json_response(text: str) -> dict:
         return parse_json_response(text)
@@ -728,7 +743,14 @@ def _fit_conversation(messages: list[dict], budget: int) -> list[dict]:
         task = {**rendered[task_index], "content": rendered[task_index]["content"][: budget // 3]}
         head.append(task)
         remaining -= len(task["content"]) + 32
-    others = [r for i, r in enumerate(rendered) if i not in (system_index, task_index)]
+    kept = {system_index, task_index}
+    for i, message in enumerate(messages):
+        size = len(rendered[i]["content"]) + 32
+        if message.get(PINNED) and size <= remaining - budget // 4:   # leave room for newer messages
+            head.append(rendered[i])
+            remaining -= size
+            kept.add(i)
+    others = [r for i, r in enumerate(rendered) if i not in kept]
     tail = _newest_within(others, remaining) if others and remaining > 64 else []
     return head + tail
 
@@ -742,6 +764,7 @@ def _fit_native_messages(messages: list[dict], budget: int) -> list[dict]:
     per_message = app_config.AGENT_TOOL_RESULT_MAX_CHARS + 200
 
     def capped(message: dict) -> dict:
+        message = {key: value for key, value in message.items() if key != PINNED}
         content = message.get("content")
         if isinstance(content, str) and len(content) > per_message:
             return {**message, "content": content[:per_message]}

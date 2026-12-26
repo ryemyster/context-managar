@@ -44,13 +44,13 @@ def _stem(word: str) -> str:
     return word.rstrip("e")
 
 
-def _stems(text: str) -> set[str]:
+def stems(text: str) -> set[str]:
     """Word stems in prose or code; snake_case and camelCase names count as their words."""
     split = re.sub(r"([a-z0-9])([A-Z])", r"\1 \2", text)
     return {_stem(word) for word in re.findall(r"[a-z]{3,}", split.lower()) if word not in _COMMON}
 
 
-def _narrow(scopes: list[Path], task: str) -> list[Path]:
+def narrow(scopes: list[Path], task: str) -> list[Path]:
     """The files the question names, else its narrowest paths.
 
     "In owner/repo/app: read runner.py" is about runner.py, not the whole folder.
@@ -75,7 +75,7 @@ def _functions_about(wanted: set[str], scopes: list[Path]) -> list[str]:
         starts = [line for line, _, _ in list_definitions(lines)]
         for start, end in zip(starts, [*starts[1:], len(lines) + 1]):
             block = lines[start - 1:end - 1]
-            blocks.append((rel_path(item), start, block, _stems("\n".join(block)) & wanted))
+            blocks.append((rel_path(item), start, block, stems("\n".join(block)) & wanted))
 
     weight = {
         word: 1 + math.log((1 + len(blocks)) / (1 + sum(word in shared for *_, shared in blocks))) for word in wanted
@@ -88,7 +88,7 @@ def _functions_about(wanted: set[str], scopes: list[Path]) -> list[str]:
     hits = []
     for _, path, start, block, shared in ranked[:_FUNCTIONS]:
         hits.append(f"{path}:{start}: {block[0].strip()[:90]}")
-        inside = [sum(weight[word] for word in _stems(line) & shared) for line in block[1:]]
+        inside = [sum(weight[word] for word in stems(line) & shared) for line in block[1:]]
         if any(inside):
             best = inside.index(max(inside)) + 1
             hits.append(f"{path}:{start + best}: {block[best].strip()[:120]}")
@@ -102,11 +102,11 @@ def find_leads(task: str, required_paths: list[str] | None = None) -> str:
     if not scopes:
         return ""
     words = words_outside_paths(task)
-    scopes = _narrow(scopes, task)
+    scopes = narrow(scopes, task)
     hits: list[str] = []
     for name in code_names_in(words)[:_MAX_NAMES]:
         hits.extend(find_places(name, scopes)[:_PLACES_PER_NAME])
-    hits.extend(_functions_about(_stems(words), scopes))
+    hits.extend(_functions_about(stems(words), scopes))
 
     lines = [_HEADER]
     size = len(_HEADER)

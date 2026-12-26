@@ -171,6 +171,22 @@ def test_attention_names_what_needs_a_look(store):
     assert any("17% of agent answers" in item["title"] for item in items)
 
 
+def test_another_large_model_in_memory_is_reported(store):
+    root, db = store
+    sink = MetricsSink()
+    sink.enable(True)
+    now = time.time()
+
+    def titles(size):
+        sink._put("health", (now - 5, "rest_deep", 1, 5.0, json.dumps({"other_models": {"big:9b": size}})))
+        sink.flush()
+        return [item["title"] for item in StatsCollector(db_path=db, output_dir=root).series("24h", now=now)["attention"]]
+
+    assert "Another model is using this Mac's memory" not in titles(500_000_000)
+    now += 1
+    assert "Another model is using this Mac's memory" in titles(8_400_000_000)
+
+
 def test_event_log_is_parsed_incrementally(store):
     root, _ = store
     now = time.time()

@@ -212,6 +212,7 @@ async def health():
         "num_ctx":                config.OLLAMA_NUM_CTX,
         "loaded_context":         loaded_context,
         "available_models":       models,
+        "other_loaded_models":    await inference.other_loaded_models(),
         "supabase":               supabase_ok,
         "vector_ready":           vector_ok,
         "vector_row_count":       vector_rows,

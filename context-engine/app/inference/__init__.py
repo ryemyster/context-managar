@@ -1,6 +1,7 @@
 """Stable inference boundary for Context Engine."""
 
 from .service import (
+    PINNED,
     agent_overhead_chars,
     agent_prefix,
     context_overflow,
@@ -9,6 +10,7 @@ from .service import (
 )
 
 __all__ = [
+    "PINNED",
     "agent_overhead_chars",
     "agent_prefix",
     "context_overflow",

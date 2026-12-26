@@ -98,7 +98,8 @@ def answer_directly(task: str, required_paths: list[str] | None = None) -> Direc
 def existing_paths(task: str, required_paths: list[str], strict: bool = True) -> list[Path]:
     """Files and folders the caller named.
 
-    A path may be relative to a repository named in the same question. When strict,
+    A path may be relative to a repository named in the same question,
+    or be left without one when only one repository has it. When strict,
     one full path that does not exist makes the result empty, because the agent can
     correct a wrong path and a script cannot.
     """
@@ -106,7 +107,8 @@ def existing_paths(task: str, required_paths: list[str], strict: bool = True) ->
     repos = [name for name in names if name.count("/") == 1 and _resolve(name)]
     found: list[Path] = []
     for name in names:
-        path = _resolve(name) or next((hit for repo in repos if (hit := _resolve(f"{repo}/{name}"))), None)
+        path = (_resolve(name) or next((hit for repo in repos if (hit := _resolve(f"{repo}/{name}"))), None)
+                or _in_one_repository(name))
         if path:
             found.append(path)
         elif strict and name.count("/") >= 2:
@@ -120,6 +122,21 @@ def _resolve(name: str) -> Path | None:
     except HTTPException:
         return None
     return path if path.exists() and path != config.REPO_ROOT else None
+
+
+def _in_one_repository(name: str) -> Path | None:
+    """The file a path without owner/repo means, if exactly one repository has it."""
+    if "." not in name.rsplit("/", 1)[-1] or ".." in name.split("/"):
+        return None
+    hits = []
+    for owner in config.REPO_ROOT.iterdir():
+        if owner.name.startswith(".") or not owner.is_dir():
+            continue
+        try:
+            hits += [f"{owner.name}/{repo.name}/{name}" for repo in owner.iterdir() if (repo / name).is_file()]
+        except OSError:
+            continue
+    return _resolve(hits[0]) if len(hits) == 1 else None
 
 
 def _looks_like_code(name: str) -> bool:
