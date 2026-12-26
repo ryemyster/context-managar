@@ -24,10 +24,13 @@ from .repo_reader import read_file, rel_path, safe_resolve, walk_repo
 from .utils import chunk_text
 
 MAX_DB_SHARE = 0.8              # the dashboard starts warning here too
-DEFAULT_ROW_BYTES = 14_000      # a chunk, its vector and the search index; used until sizes are known
+DEFAULT_ROW_BYTES = 5_000       # a chunk, its vector and the search index; used until sizes are known
 # Git worktrees kept inside a repository are copies of it. Scans and searches may still
 # look inside one; indexing them would store the same code once per copy.
 WORKTREE_DIRS = ("/.claude/worktrees/", "/.worktrees/")
+# Longer JSON files are data (test fixtures, lock files). They took half of one project's
+# rows and don't help anyone find code.
+MAX_JSON_CHARS = 20_000
 LISTED = 50                     # most file names returned per list
 
 _lock = asyncio.Lock()          # two runs could each pass the space check and together exceed it
@@ -41,7 +44,8 @@ class Plan:
     unchanged_rows: int = 0
     unreadable: list[str] = field(default_factory=list)
     cut_short: list[str] = field(default_factory=list)            # larger than MAX_FILE_BYTES
-    gone: dict[str, list[str]] = field(default_factory=dict)      # deleted file -> its row ids
+    data_files: list[str] = field(default_factory=list)           # JSON longer than MAX_JSON_CHARS
+    gone: dict[str, list[str]] = field(default_factory=dict)      # deleted or data file -> its row ids
     bad_paths: list[str] = field(default_factory=list)
 
 
@@ -71,6 +75,9 @@ def _read_files(base: Path, plan: Plan) -> dict[str, list[str]]:
         if not content.strip():
             if item.stat().st_size:
                 plan.unreadable.append(path)
+            continue
+        if item.suffix == ".json" and len(content) > MAX_JSON_CHARS:
+            plan.data_files.append(path)
             continue
         if len(content) >= config.MAX_FILE_BYTES:
             plan.cut_short.append(path)
@@ -107,8 +114,10 @@ async def make_plan(paths: list[str], force: bool) -> Plan | None:
             plan.unchanged_rows += len(wanted & have)
             if force or wanted != have:
                 plan.changed[path] = chunks
+        data_files = set(plan.data_files)
         plan.gone.update({
-            path: list(rows.values()) for path, rows in stored.items() if path not in files and _is_gone(path)
+            path: list(rows.values()) for path, rows in stored.items()
+            if path in data_files or (path not in files and _is_gone(path))
         })
     return plan
 
@@ -144,6 +153,8 @@ async def run(paths: list[str], *, force: bool = False, dry_run: bool = False) -
             "removed_files": sorted(plan.gone)[:LISTED],
             "unreadable_files": plan.unreadable[:LISTED],
             "cut_short_files": plan.cut_short[:LISTED],
+            "data_files_skipped": len(set(plan.data_files)),
+            "data_files": sorted(set(plan.data_files))[:LISTED],
             "missing_paths": plan.bad_paths,
             "new_chunks": plan.new_rows,
             "needed_bytes": space["needed_bytes"],

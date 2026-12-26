@@ -496,11 +496,14 @@ _Generated: {ts()}_
 - Chunks stored: {result.get("indexed", 0)}, already up to date: {result.get("skipped", 0)}
 - Errors: {result.get("errors", 0)}
 
-## Deleted files moved to the archive
+## Deleted and data files moved to the archive
 {_list(result.get("removed_files") or [])}
 
 ## Files not covered in full
 {_list([*(result.get("unreadable_files") or []), *(f"{name} (only the start was indexed)" for name in result.get("cut_short_files") or [])])}
+
+## Large JSON files left out: {result.get("data_files_skipped", 0)}
+{_list(result.get("data_files") or [])}
 
 ## Paths that do not exist
 {_list(result.get("missing_paths") or [])}
