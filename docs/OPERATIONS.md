@@ -88,7 +88,15 @@ from disk leave the search table; their rows move to the archive. JSON files ove
 characters are left out, because they are nearly always test data or lock files; the
 report lists them. A run that would take
 the database past 80% of `SUPABASE_DB_LIMIT_MB` is refused before anything changes.
-Nothing re-indexes on its own yet.
+
+A project indexed once is then kept up to date: every `AUTO_INDEX_MINUTES` (default 15,
+0 = off) the engine compares file sizes and times, and indexes only what changed. It holds
+back while a question is being answered. The System tab shows when each project was last
+indexed and checked.
+
+`/vector-search` combines search by meaning (Supabase) with search by words (a local file,
+`metrics/keyword-index.sqlite3`, safe to delete: the next `/index` rebuilds it). Send
+`repo` to search one project. If Supabase is down, search by words still answers.
 
 ### Database space
 

@@ -691,6 +691,9 @@ function renderSystem() {
     kinds.length ? el("p", { class: "sub" }, `Clearing what is over 30 days old frees about ${bytes(room.throwaway_old_bytes)}. To preview it: `, el("code", { text: "bash scripts/purge-archive.sh" })) : null);
   lines("chart-database", state.series.database_sizes, [{ name: "Size", color: "blue", values: state.series.database_sizes.map((r) => r.bytes) }],
     { label: "Database size over time", none: "No size recorded in this period.", format: bytes, step: (v) => 2 ** Math.ceil(Math.log2(Math.max(v, 1))), wash: true });
+  const kept = Object.entries((deep && deep.detail && deep.detail.indexed_projects) || {});
+  fill("freshness", kept.length ? table(["Kept up to date", "Last indexed", "Last checked", "Status"], kept.map(([name, p]) =>
+    [name, ago(p.indexed_at), ago(p.checked_at), p.problem ? status("warning", p.problem) : status("good", "Up to date")]), "") : el("p", { class: "sub" }, "No project is kept up to date yet. Index one to start: ", el("code", { text: "bash scripts/index.sh owner/repo" })));
   bars("projects", ((database && database.projects) || []).map((p) => ({ name: p.name, value: p.rows })), "Counts arrive with the next full check.");
   const outages = ["rest", "mcp"].flatMap((t) => uptime[t].incidents.map((x) => ({ ...x, service: t.toUpperCase() }))).sort((a, b) => b.started_at - a.started_at);
   fill("outages", table(["Service", "Started", "#Lasted"], outages.slice(0, 10).map((x) => [x.service, date(x.started_at, true), x.ended_at ? time((x.ended_at - x.started_at) * 1000) : "Ongoing"]), "No outages in this period."),

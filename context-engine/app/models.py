@@ -147,6 +147,7 @@ class VectorSearchRequest(DiscoveryOptions):
     query: str
     limit: int = 8
     threshold: float = 0.3   # cosine similarity floor; prose/markdown typically 0.2-0.5, code 0.5-0.8
+    repo: str = ""           # owner/repo: only its files, and notes stored for it
 
 class IndexRequest(BaseModel):
     paths: list[str] = ["."]
