@@ -142,6 +142,16 @@ class OllamaProvider:
             log.debug("ollama loaded_models failed: %s", exc)
         return []
 
+    async def loaded_model_sizes(self) -> dict[str, int]:
+        """Memory each loaded model takes, in bytes, from /api/ps."""
+        try:
+            response = await self.get_client().get("/api/ps", timeout=5.0)
+            if response.status_code == 200:
+                return {model["name"]: int(model.get("size") or 0) for model in response.json().get("models", [])}
+        except Exception as exc:
+            log.debug("ollama loaded_model_sizes failed: %s", exc)
+        return {}
+
     async def loaded_context(self, model: str) -> int | None:
         """Context length Ollama loaded the model with, from /api/ps.
 

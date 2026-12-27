@@ -21,7 +21,7 @@ const OUTCOMES = {
 const VERDICTS = { keep: "Useful, kept", done: "Done, forgotten", wrong: "Wrong" };
 const REASONS = {
   verification_failed: "Failed the check", verification_unavailable: "Check didn't run", max_iterations: "Ran out of steps",
-  timeout: "Ran out of time", model_error: "Model error", coverage_incomplete: "Skipped a required file",
+  timeout: "Ran out of time", model_error: "Model error", coverage_incomplete: "Skipped a required file", needs_detail: "Question too vague",
   final_answer: "No clear verdict", error: "Engine error", unknown: "Not recorded",
 };
 const COMPONENTS = {

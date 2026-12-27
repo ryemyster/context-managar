@@ -101,6 +101,7 @@ async def probe_rest_deep(client: httpx.AsyncClient) -> None:
             "database": body.get("database"),
             "indexed_projects": body.get("indexed_projects") or {},
             "context_tokens": body.get("loaded_context") or body.get("num_ctx"),
+            "other_models": body.get("other_loaded_models") or {},
             "components": {
                 name: {
                     "ok": bool(check.get("ok")),

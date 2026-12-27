@@ -351,7 +351,9 @@ async def _run_agent_now(run_id: str, req: AgentRunRequest) -> None:
     try:
         warnings = []
         unverified = result.stopped_reason in config.UNVERIFIED_STOP_REASONS
-        if unverified:
+        if result.stopped_reason == "needs_detail":
+            warnings.append("the question names no repository, file or function; nothing was read")
+        elif unverified:
             warnings.append(f"agent stopped with {result.stopped_reason}; final_answer is NOT verified")
         elif result.stopped_reason != "final_answer":
             warnings.append(

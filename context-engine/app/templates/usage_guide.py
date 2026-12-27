@@ -45,6 +45,8 @@ def get_usage_guide(
         "`investigate_codebase` MCP tool for delegated repository work; use direct REST endpoints only for bounded "
         "primitive retrieval or service operations.\n"
         f"- **Choosing a Tool**: {DELEGATION_RULE}\n"
+        "- **Vague Questions**: A question without a repository, file or code name returns `stopped_reason: "
+        "needs_detail` at once, with what to add and files that may be meant. Add that and ask again.\n"
         "- **Script Answers**: Two kinds of `investigate_codebase` question are answered by a script, without the "
         "model: which names in a document are missing from a folder (give both paths), and where one exact name is "
         "used. The result has `verification.method: script`. Name `tools` in the request to use the agent instead.\n"

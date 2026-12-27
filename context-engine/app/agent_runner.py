@@ -17,8 +17,11 @@ from pathlib import Path
 
 from . import config, request_log
 from . import tool_registry
+from .clarify import ask_back
 from .direct_answers import DirectAnswer, answer_directly
+from .first_reads import choose_reads
 from .inference import (
+    PINNED,
     agent_overhead_chars,
     agent_prefix,
     context_overflow,
@@ -41,6 +44,8 @@ _BASE_SYSTEM_PROMPT = (
     f"Repository root: {config.REPO_ROOT}"
 )
 
+_MAX_NOTHING_NEW = 3   # useless tool calls in a row before the agent has to answer
+
 
 @dataclass
 class AgentResult:
@@ -48,7 +53,7 @@ class AgentResult:
     iterations: int
     tool_calls_made: list[dict] = field(default_factory=list)
     # "final_answer" | "max_iterations" | "timeout" | "model_error" | "coverage_incomplete"
-    # | "verification_failed" | "verification_unavailable"
+    # | "verification_failed" | "verification_unavailable" | "needs_detail"
     stopped_reason: str = "final_answer"
     message_history: list[dict] = field(default_factory=list)
     memory_context_used: bool = False
@@ -414,6 +419,15 @@ async def run_agent(
         direct = await asyncio.to_thread(answer_directly, task, required_paths)
         if direct:
             return _direct_result(direct, required_paths or [])
+    if not tools and not system_prompt:
+        try:
+            missing = await asyncio.to_thread(ask_back, task, required_paths)
+        except Exception as exc:   # when in doubt, let the agent try
+            log.warning("agent_runner clarify failed: %s", exc)
+            missing = ""
+        if missing:
+            log.info("agent_runner asked for detail instead of running")
+            return AgentResult(final_answer=missing, iterations=0, stopped_reason="needs_detail", source_chars=0)
 
     tool_defs = tool_registry.get_tool_definitions(available_tools)
     system    = _build_system_prompt(tool_defs, system_prompt)
@@ -461,6 +475,13 @@ async def run_agent(
             messages[1]["content"] += "\n\n" + leads
             log.info("agent_runner search_first leads=%d chars=%d", leads.count("\n"), len(leads))
 
+    first_calls: list[dict] = []
+    if "read_file" in available_tools:
+        try:
+            first_calls = await asyncio.to_thread(_first_reads, task, required_paths, messages)
+        except Exception as exc:   # the agent can still read for itself
+            log.warning("agent_runner first_reads failed: %s", exc)
+
     t_start = time.monotonic()
 
     selection_model = model or inference.settings.selection_model
@@ -470,8 +491,10 @@ async def run_agent(
              await inference.context_tokens(selection_model), config.OLLAMA_NUM_CTX, selection_model)
 
     final_answer, stopped_reason, iterations_done, tool_calls_made, plan_state = await _execute_loop(
-        messages, tool_defs, model, allowed_scopes, max_iter, t_start, budget
+        messages, tool_defs, model, allowed_scopes, max_iter, t_start, budget,
+        prior_calls=first_calls,
     )
+    tool_calls_made = [*first_calls, *tool_calls_made]
 
     evidence_coverage = _evidence_coverage(required_paths, tool_calls_made)
     if stopped_reason == "final_answer" and not evidence_coverage["complete"]:
@@ -522,6 +545,12 @@ async def run_agent(
             stopped_reason = "verification_unavailable"
             final_answer = _mark_unverified(final_answer, verification)
 
+    if stopped_reason == "model_error" and (others := await inference.other_loaded_models()):
+        final_answer += (
+            f" Another model is loaded and shares the memory: {', '.join(others)}. "
+            "Ask again when it has finished."
+        )
+
     log.info("agent_runner done stopped=%s iterations=%d tool_calls=%d dur=%.1fs",
              stopped_reason, iterations_done, len(tool_calls_made), time.monotonic() - t_start)
 
@@ -544,6 +573,23 @@ async def run_agent(
     )
 
 
+def _first_reads(task: str, required_paths: list[str], messages: list[dict]) -> list[dict]:
+    """Put the source the question names into the conversation, as read_file results."""
+    calls = []
+    entry = request_log.current()
+    for read in choose_reads(task, required_paths):
+        arguments = {"file": read.file, "offset": read.start, "limit": read.end - read.start + 1}
+        messages.append({"role": "assistant", "content": "", PINNED: True,
+                         "tool_calls": [{"function": {"name": "read_file", "arguments": arguments}}]})
+        messages.append({"role": "tool", "content": read.text, PINNED: True})
+        if entry:
+            entry.add_tool_call("read_file", arguments, read.text, 0.0, True)
+        calls.append({"name": "read_file", "arguments": arguments, "result": read.text[:300], "evidence": read.text})
+    if calls:
+        log.info("agent_runner first_reads parts=%d chars=%d", len(calls), sum(len(c["evidence"]) for c in calls))
+    return calls
+
+
 async def _execute_loop(
     messages: list[dict],
     tool_defs: list[dict],
@@ -564,6 +610,8 @@ async def _execute_loop(
     stopped_reason = "max_iterations"
     iterations_done = 0
     skipped_repeats = 0
+    seen_results = {str(call.get("evidence") or "") for call in prior_calls or []}
+    nothing_new = 0   # tool calls in a row that failed or returned what was already known
 
     async def synthesize() -> str:
         return await _answer_from_current_evidence(
@@ -584,7 +632,8 @@ async def _execute_loop(
         call_timeout = min(config.OLLAMA_AGENT_CALL_TIMEOUT, remaining)
 
         has_tool_evidence = any(msg.get("role") == "tool" for msg in messages)
-        if tool_defs and has_tool_evidence and i == max_iter - 1:
+        # Out of steps, or going in circles: answer from what there is.
+        if tool_defs and has_tool_evidence and (i == max_iter - 1 or nothing_new >= _MAX_NOTHING_NEW):
             synthesized_answer = await synthesize()
             if synthesized_answer:
                 final_answer = synthesized_answer
@@ -873,6 +922,8 @@ async def _execute_loop(
                     pass
 
             serialized = _serialize_tool_result(result)
+            nothing_new = nothing_new + 1 if serialized.startswith("[") or serialized in seen_results else 0
+            seen_results.add(serialized)
             entry = request_log.current()
             if entry:
                 entry.add_tool_call(name, arguments, serialized, tool_ms, result.ok)
@@ -947,7 +998,9 @@ async def _verify_answer(
         "Tool evidence is only the content of the messages above whose role is \"tool\"; "
         "prior memory and assistant messages are not evidence. "
         "Treat facts stated in the GOAL as given; judge only the answer's own specific claims "
-        "(names, files, line numbers, values) against the evidence. "
+        "(names, files, values, conditions) against the evidence. "
+        "Fail it when a main claim contradicts the evidence, has no support in it, or does not answer the GOAL. "
+        "A line number that is a few lines off, a detail that is left out, or different wording is not a reason to fail. "
         "Also fail an answer that names a different setting, function, or file than the one "
         "the GOAL asks about, even if that other item appears in the evidence.\n\n"
         f"GOAL: {goal}\n\n"

@@ -684,6 +684,8 @@ def _summarize_payload(name: str, payload: dict[str, Any]) -> str:
         stopped = payload.get("stopped_reason") or ""
         status = payload.get("status") or stopped or "complete"
         answer = _answer_excerpt(payload.get("final_answer"))
+        if stopped == "needs_detail":
+            return answer
         if stopped and stopped != "final_answer":
             partial = answer and not answer.startswith("[agent completed")
             if partial:

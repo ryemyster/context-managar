@@ -88,6 +88,7 @@ AGENT_MAX_REPAIR_ITERATIONS = int(os.getenv("AGENT_MAX_REPAIR_ITERATIONS",   "3"
 UNVERIFIED_STOP_REASONS = frozenset({"verification_failed", "verification_unavailable"})
 AGENT_TOOL_RESULT_MAX_CHARS = int(os.getenv("AGENT_TOOL_RESULT_MAX_CHARS",   "3000"))   # truncate tool results to protect context window
 AGENT_SEARCH_FIRST_CHARS    = int(os.getenv("AGENT_SEARCH_FIRST_CHARS",      "1500"))   # search results given to the agent before its first step; 0 turns this off
+AGENT_FIRST_READS_CHARS     = int(os.getenv("AGENT_FIRST_READS_CHARS",       "7000"))   # source text of the named files and functions, read before the first step and kept in view; 0 turns this off
 AGENT_EVIDENCE_MAX_CHARS    = int(os.getenv("AGENT_EVIDENCE_MAX_CHARS",      "20000"))  # conversation and tool evidence shown to every agent step, newest first; cut further when the loaded context is smaller
 
 # ── Paths ──────────────────────────────────────────────────────────────────────
