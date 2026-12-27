@@ -104,17 +104,38 @@ def put_note(path: str, text: str, repo: str) -> None:
         _replace(connection, path, chunk_text(text, chunk_size=500, overlap=50), repo)
 
 
+def note_repo(value: object) -> str:
+    """owner/repo for however a note names its project: that, a full path, or the bare name."""
+    text = str(value or "").strip().rstrip("/")
+    root = f"{config.REPO_ROOT}/"
+    if text.startswith(root):
+        return "/".join(text[len(root):].split("/")[:2])
+    if text and "/" not in text and text not in {".", ".."}:
+        try:
+            homes = [owner.name for owner in config.REPO_ROOT.iterdir()
+                     if not owner.name.startswith(".") and (owner / text).is_dir()]
+        except OSError:
+            homes = []
+        if len(homes) == 1:
+            return f"{homes[0]}/{text}"
+    return text
+
+
 def sync_notes(records: Path) -> int:
-    """Add the notes whose records are on disk and that the index doesn't have yet."""
+    """Add the notes whose records are on disk and that the index doesn't have yet, or has under another project."""
     known = note_repos()
     added = 0
     for item in records.glob("context_note-*.json"):
         path = f"context_note://context_note/{item.stem}"
-        if path in known:
-            continue
         try:
-            note = json.loads(item.read_text(encoding="utf-8"))["request"]
-            put_note(path, note_text(note), str(note.get("repo") or ""))
+            record = json.loads(item.read_text(encoding="utf-8"))
+            if (record.get("note_state") or {}).get("state", "active") != "active":
+                continue
+            note = record["request"]
+            repo = note_repo(note.get("repo"))
+            if known.get(path) == repo:
+                continue
+            put_note(path, note_text(note), repo)
             added += 1
         except (OSError, ValueError, KeyError, TypeError) as exc:
             log.debug("note not added to the keyword index path=%s: %s", item.name, exc)

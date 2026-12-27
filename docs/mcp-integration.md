@@ -51,6 +51,7 @@ Primary tools:
 | `review_diff` | `POST /diff-summary` | Risk review after edits; send the whole diff, it is reviewed in parts |
 | `audit_issue` | Issue-auditor start, then status polling | Evidence-based issue audit |
 | `store_context_note` | `POST /store-context-note` | Durable curated plans, decisions, and triage notes |
+| `manage_notes` | `POST /notes` | List, open, replace, archive or restore saved notes |
 | `close_runs` | `POST /agents/run/close` | Keep, forget or mark wrong the runs a session made |
 
 Advanced direct tools:

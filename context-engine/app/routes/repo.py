@@ -6,7 +6,8 @@ import time
 import asyncio
 from pathlib import Path
 from fastapi import APIRouter, HTTPException, Body
-from .. import artifact_store, config, keyword_index, request_log, supabase_vector
+from pydantic import ValidationError
+from .. import artifact_store, config, keyword_index, notes, request_log, supabase_vector
 from .. import markdown_writer as mw
 from ..context_builder import build_context
 from ..dependency_mapper import map_dependencies
@@ -21,7 +22,7 @@ from ..search_worker import extract_imports, find_in_repo
 from ..models import (
     ScanRequest, FindRequest, DependenciesRequest, RoutesRequest,
     ReadRequest, SummarizeRequest, ContextRequest, DiffRequest,
-    StoreContextNoteRequest,
+    ManageNotesRequest, StoreContextNoteRequest,
 )
 from ..response_shaper import limits_for, reference, read_response, shaped_response
 
@@ -43,30 +44,30 @@ _SUMMARY_SCHEMA = {
 }
 
 
-def _context_note_markdown(req: StoreContextNoteRequest, artifact_id: str) -> str:
-    tags = ", ".join(req.tags) if req.tags else "none"
+def _context_note_markdown(note: dict, artifact_id: str) -> str:
+    tags = ", ".join(note["tags"]) if note["tags"] else "none"
     return (
-        f"# {req.title}\n\n"
+        f"# {note['title']}\n\n"
         f"- Artifact ID: `{artifact_id}`\n"
-        f"- Source: `{req.source}`\n"
-        f"- Repo: `{req.repo}`\n"
-        f"- Scope: `{req.scope}`\n"
+        f"- Source: `{note['source']}`\n"
+        f"- Repo: `{note['repo']}`\n"
+        f"- Scope: `{note['scope']}`\n"
         f"- Tags: {tags}\n\n"
         "## Content\n\n"
-        f"{req.content.strip()}\n"
+        f"{note['content'].strip()}\n"
     )
 
 
-def _context_note_retrieval_hints(req: StoreContextNoteRequest, artifact_id: str) -> dict:
-    hint_terms = [req.title, req.repo, req.scope, req.source, *req.tags]
+def _context_note_retrieval_hints(note: dict, artifact_id: str) -> dict:
+    hint_terms = [note["title"], note["repo"], note["scope"], note["source"], *note["tags"]]
     return {
         "artifact_ref": f"context_note://context_note/{artifact_id}",
         "vector_query": " ".join(term for term in hint_terms if term),
         "filters": {
-            "repo": req.repo,
-            "scope": req.scope,
-            "source": req.source,
-            "tags": req.tags,
+            "repo": note["repo"],
+            "scope": note["scope"],
+            "source": note["source"],
+            "tags": note["tags"],
         },
     }
 
@@ -467,40 +468,28 @@ async def context(req: ContextRequest):
     return response_payload
 
 
-@router.post("/store-context-note")
-async def store_context_note(req: StoreContextNoteRequest):
-    """
-    Persist a curated context note as a durable artifact and index it immediately.
-    """
-    response_payload = {
-        "title": req.title,
-        "content": req.content,
-        "source": req.source,
-        "tags": req.tags,
-        "repo": req.repo,
-        "scope": req.scope,
-        "kind": "context_note",
-    }
+async def _store_note(note: dict) -> dict:
+    """Save a note's record and put it in both searches."""
+    response_payload = {**note, "kind": "context_note"}
     artifact_id = artifact_store.make_event_id(
         "context_note",
-        {"request": req.model_dump(), "response": response_payload},
+        {"request": note, "response": response_payload},
     )
-    markdown = _context_note_markdown(req, artifact_id)
     artifacts = artifact_store.write_record(
         event_id=artifact_id,
         tool="context_note",
-        request=req.model_dump(),
+        request=note,
         response=response_payload,
-        markdown=markdown,
+        markdown=_context_note_markdown(note, artifact_id),
     )
     vector_warnings = await supabase_vector.store_artifact_record(
         artifacts["record"],
         source_type="context_note",
     )
-    retrieval_hints = _context_note_retrieval_hints(req, artifacts["event_id"])
+    retrieval_hints = _context_note_retrieval_hints(note, artifacts["event_id"])
     try:
         await asyncio.to_thread(
-            keyword_index.put_note, retrieval_hints["artifact_ref"], keyword_index.note_text(req.model_dump()), req.repo)
+            keyword_index.put_note, retrieval_hints["artifact_ref"], keyword_index.note_text(note), keyword_index.note_repo(note["repo"]))
     except Exception as exc:   # the note is saved; sync_notes adds it on the next round
         log.warning("note not added to the keyword index: %s", exc)
     return {
@@ -511,6 +500,59 @@ async def store_context_note(req: StoreContextNoteRequest):
         "warnings": vector_warnings,
         "artifacts": artifacts,
     }
+
+
+@router.post("/store-context-note")
+async def store_context_note(req: StoreContextNoteRequest):
+    """
+    Persist a curated context note as a durable artifact and index it immediately.
+    A session note leaves search after 14 days, or after expires_in_days.
+    """
+    return await _store_note(notes.with_expiry(req.model_dump()))
+
+
+@router.post("/notes")
+async def manage_notes(req: ManageNotesRequest):
+    """
+    Look after curated notes: list, open, replace, archive or restore them.
+
+    Nothing is ever deleted. A replaced, archived or expired note leaves search,
+    can still be opened, and can be restored.
+    """
+    try:
+        if req.action == "list":
+            return await asyncio.to_thread(
+                notes.list_notes, req.repo, req.scope or "", req.tag, "" if req.state == "all" else req.state, req.limit)
+        if req.action == "open":
+            return {"note": await asyncio.to_thread(notes.open_note, req.note_id)}
+        if req.action == "archive":
+            return {"note": await notes.archive(req.note_id, req.reason)}
+        if req.action == "restore":
+            return {"note": await notes.restore(req.note_id)}
+
+        old = notes.check_replaceable(req.note_id)
+        changes = {name: value for name in ("title", "content", "source", "repo", "scope", "tags")
+                   if (value := getattr(req, name)) not in ("", None)}
+        if not changes and req.expires_in_days is None:
+            raise notes.NoteError("a replacement needs at least one changed field, such as content")
+        kept_end = old.get("expires_at") if req.expires_in_days is None and "scope" not in changes else None
+        note = StoreContextNoteRequest(**{
+            **{name: old.get(name) for name in ("title", "content", "source", "repo", "scope")},
+            "tags": old.get("tags") or [], **changes, "expires_in_days": req.expires_in_days,
+        }).model_dump()
+        note = {**note, "expires_at": kept_end} if kept_end else notes.with_expiry(note)
+        note.pop("expires_in_days", None)
+        stored = await _store_note({**note, "replaces": req.note_id})
+        # The new one is in place first, so a failure here leaves both rather than none.
+        try:
+            await notes.mark_replaced(req.note_id, stored["artifact_id"])
+        except notes.NoteError as exc:
+            stored["warnings"] = [*stored["warnings"], f"the old note is still in search: {exc}"]
+        return {"note": await asyncio.to_thread(notes.open_note, stored["artifact_id"]), "warnings": stored["warnings"]}
+    except ValidationError as exc:
+        raise HTTPException(status_code=422, detail=[error["msg"] for error in exc.errors()]) from exc
+    except notes.NoteError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
 
 
 @router.post("/diff-summary")

@@ -121,6 +121,20 @@
       </div>
     </section>
 
+    <section role="tabpanel" id="panel-notes" aria-labelledby="tab-notes" hidden>
+      <div class="grid" id="note-tiles"></div>
+      <div class="filters">
+        <input type="search" id="note-search" placeholder="Search notes, tags or sources" aria-label="Search notes">
+        <select id="note-state" aria-label="Status"></select>
+        <select id="note-repo" aria-label="Project"></select>
+        <span class="sub" id="note-count"></span>
+      </div>
+      <div class="card">
+        <p class="desc">Decisions and plans that agents saved. Nothing here is deleted: an old note only leaves search. To change one, ask your agent to use manage_notes.</p>
+        <div class="table-wrap" id="note-table"></div>
+      </div>
+    </section>
+
     <section role="tabpanel" id="panel-quality" aria-labelledby="tab-quality" hidden>
       <div class="grid" id="quality-tiles"></div>
       <div class="grid" id="verdict-tiles"></div>

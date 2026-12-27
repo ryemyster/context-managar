@@ -3,7 +3,7 @@
 // plain DOM and SVG. No outside code, so the page works under a strict CSP.
 
 const RANGES = [["24h", "24 hours"], ["7d", "7 days"], ["30d", "30 days"], ["90d", "90 days"], ["all", "All"]];
-const TABS = [["overview", "Overview"], ["savings", "Savings"], ["requests", "Requests"], ["agent", "Agent"], ["quality", "Quality"], ["speed", "Speed"], ["system", "System"]];
+const TABS = [["overview", "Overview"], ["savings", "Savings"], ["requests", "Requests"], ["agent", "Agent"], ["notes", "Notes"], ["quality", "Quality"], ["speed", "Speed"], ["system", "System"]];
 const REFRESH_MS = 30000;
 const DASH = "–";
 
@@ -709,7 +709,45 @@ function renderSystem() {
   ]));
 }
 
-const RENDER = { overview: renderOverview, savings: renderSavings, requests: renderRequests, agent: renderAgent, quality: renderQuality, speed: renderSpeed, system: renderSystem };
+// ── notes ─────────────────────────────────────────────────────────────────────
+const NOTE_STATES = { active: ["In search", "good"], replaced: ["Replaced", "neutral"], archived: ["Archived", "neutral"], expired: ["Expired", "neutral"] };
+const isoDate = (text) => (text ? date(Date.parse(text) / 1000) : DASH);
+function renderNotes() {
+  const { notes, counts } = state.notes, search = $("note-search").value.trim().toLowerCase(), wanted = $("note-state").value, repo = $("note-repo").value;
+  const repos = [...new Set(notes.map((n) => n.repo))].sort();
+  fill("note-repo", el("option", { value: "", text: "All projects" }), repos.map((name) => el("option", { value: name, text: name })));
+  $("note-repo").value = repos.includes(repo) ? repo : "";
+  fill("note-tiles", Object.entries(NOTE_STATES).map(([key, [name]]) => tile(name, compact(counts[key]), { active: "Found by every search", replaced: "A newer version took over", archived: "Set aside by an agent", expired: "Past their end date" }[key])));
+  const rows = notes.filter((n) => (!wanted || n.state === wanted) && (!$("note-repo").value || n.repo === $("note-repo").value)
+    && (!search || [n.title, n.repo, n.source, n.excerpt, ...n.tags].some((v) => v.toLowerCase().includes(search))));
+  $("note-count").textContent = plural(rows.length, "note");
+  const list = table(["Saved", "~Note", "Project", "Scope", "Ends", "Status"], rows.slice(0, 200).map((n) =>
+    [isoDate(n.created_at), el("div", {}, el("button", { class: "request-text", type: "button", text: n.title }), n.tags.length ? el("div", { class: "sub", text: n.tags.join(", ") }) : null),
+      n.repo, n.scope, isoDate(n.expires_at), status(NOTE_STATES[n.state][1], NOTE_STATES[n.state][0])]), "No notes match.");
+  list.querySelectorAll("tbody tr").forEach((row, i) => {
+    row.className = "link-row";
+    row.addEventListener("click", () => { if (!String(getSelection())) openNote(rows[i].id); });
+  });
+  fill("note-table", list, rows.length > 200 ? el("p", { class: "sub", text: "Showing the newest 200. Search to narrow the list." }) : null);
+}
+async function openNote(id) {
+  const box = $("trace");
+  $("trace-title").textContent = "Note";
+  fill("trace-body", empty("Loading…"));
+  if (!box.open) box.showModal();
+  let n;
+  try { n = await get("/api/notes/" + encodeURIComponent(id)); } catch (error) { return fill("trace-body", empty(`Could not load this note: ${error.message}`)); }
+  const fact = (label, value) => (value && value !== DASH ? el("span", { text: `${label}: ${value}` }) : null);
+  const other = (label, to) => { const link = el("button", { class: "btn", type: "button", text: label }); link.addEventListener("click", () => openNote(to)); return link; };
+  $("trace-title").textContent = n.title;
+  fill("trace-body", el("div", { class: "facts" }, status(NOTE_STATES[n.state][1], NOTE_STATES[n.state][0]), fact("Project", n.repo), fact("Scope", n.scope), fact("Saved", isoDate(n.created_at)),
+    fact("Ends", isoDate(n.expires_at)), fact("Source", n.source), fact("Tags", n.tags.join(", ")), fact("Reason", n.reason), fact("Id", n.id)),
+    n.replaced_by ? other("Open the newer version", n.replaced_by) : null, n.replaces ? other("Open the version before it", n.replaces) : null,
+    el("pre", { class: "text", text: n.content }));
+  box.scrollTop = 0;
+}
+
+const RENDER = { overview: renderOverview, savings: renderSavings, requests: renderRequests, agent: renderAgent, notes: renderNotes, quality: renderQuality, speed: renderSpeed, system: renderSystem };
 function render() {
   if (!state.overview || !state.series) return;
   const { health } = state.overview;
@@ -746,7 +784,7 @@ async function load() {
   const range = state.range;
   try {
     const query = "?range=" + encodeURIComponent(range);
-    [state.agent, state.overview, state.series, state.requests] = await Promise.all([get("/api/agent" + query), get("/api/overview"), get(`/api/series${query}&utc_offset_min=${-new Date().getTimezoneOffset()}`), get(`/api/requests${query}&limit=1000`)]);
+    [state.notes, state.agent, state.overview, state.series, state.requests] = await Promise.all([get("/api/notes"), get("/api/agent" + query), get("/api/overview"), get(`/api/series${query}&utc_offset_min=${-new Date().getTimezoneOffset()}`), get(`/api/requests${query}&limit=1000`)]);
     render();
   } catch (error) {
     $("subtitle").textContent = `Could not load: ${error.message}`;
@@ -792,6 +830,8 @@ fill("tabs", TABS.map(([key, name], i) => {
 fill("request-outcome", el("option", { value: PROBLEMS, text: "Incomplete and failed" }), el("option", { value: "", text: "All results" }),
   el("option", { value: "verified+completed", text: "Answered" }), el("option", { value: "rejected+incomplete", text: "Rejected or incomplete" }), el("option", { value: "wrong", text: "Reported wrong" }), Object.entries(OUTCOMES).map(([key, [name]]) => el("option", { value: key, text: name })));
 for (const id of ["request-search", "request-outcome", "request-tool"]) $(id).addEventListener("input", () => { state.shown = PAGE; state.tool = $("request-tool").value; renderRequests(); });
+fill("note-state", el("option", { value: "active", text: "In search" }), el("option", { value: "", text: "All notes" }), ["replaced", "archived", "expired"].map((key) => el("option", { value: key, text: NOTE_STATES[key][0] })));
+for (const id of ["note-search", "note-state", "note-repo"]) $(id).addEventListener("input", renderNotes);
 $("request-chip").addEventListener("click", () => { state.drill = null; state.shown = PAGE; renderRequests(); });
 $("trace-close").addEventListener("click", () => $("trace").close());
 $("trace").addEventListener("click", (event) => { if (event.target === $("trace")) $("trace").close(); });

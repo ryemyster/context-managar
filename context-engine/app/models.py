@@ -185,6 +185,7 @@ class StoreContextNoteRequest(BaseModel):
     tags: list[str] = []
     repo: str
     scope: NoteScope
+    expires_in_days: int | None = Field(default=None, ge=1, le=3650)   # session notes: 14 when left out
 
     @field_validator("title", "content", "source", "repo")
     @classmethod
@@ -209,6 +210,23 @@ class StoreContextNoteRequest(BaseModel):
             seen.add(key)
             tags.append(normalized)
         return tags
+
+
+class ManageNotesRequest(BaseModel):
+    action: Literal["list", "open", "replace", "archive", "restore"]
+    note_id: str = ""                       # all actions but list
+    repo: str = ""                          # list: filter. replace: new value, as the fields below
+    scope: NoteScope | None = None
+    tag: str = ""
+    state: Literal["active", "replaced", "archived", "expired", "all"] = "active"
+    limit: int = Field(default=50, ge=1, le=500)
+    title: str = ""
+    content: str = ""
+    source: str = ""
+    tags: list[str] | None = None
+    expires_in_days: int | None = Field(default=None, ge=1, le=3650)
+    reason: str = Field(default="", max_length=500)
+
 
 class DraftRequest(BaseModel):
     task: str                           # what to implement — be specific

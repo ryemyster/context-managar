@@ -13,6 +13,8 @@ two JSON endpoints built by stats_collector.
     GET /api/series?range=7d           totals, trends, speed, quality, uptime
     GET /api/requests?range=7d         the most recent requests
     GET /api/agent?range=7d            the engine as a tree: callers, handlers, tools, flows
+    GET /api/notes                     every curated note, without its full text
+    GET /api/notes/{id}                one note with its text
     GET /api/requests/{id}             one request: question, answer, check, steps
 
 Local by default: it listens on this machine and only answers to a local host
@@ -39,7 +41,7 @@ from fastapi.responses import HTMLResponse, PlainTextResponse
 from fastapi.staticfiles import StaticFiles
 
 sys.path.insert(0, os.path.dirname(__file__))
-from app import config
+from app import config, notes
 from app.logger import log
 from app.metrics_sink import sink
 from app.stats_collector import RANGES_S, StatsCollector
@@ -216,6 +218,19 @@ async def series(range: str = Query("7d"), utc_offset_min: int = Query(0, ge=-84
 @app.get("/api/requests")
 async def recent_requests(range: str = Query("7d"), limit: int = Query(200, ge=1, le=1000)) -> dict[str, Any]:
     return await asyncio.to_thread(collector.recent_requests, _check_range(range), limit)
+
+
+@app.get("/api/notes")
+async def saved_notes() -> dict[str, Any]:
+    return await asyncio.to_thread(notes.list_notes, "", "", "", "", 1000)
+
+
+@app.get("/api/notes/{note_id}")
+async def saved_note(note_id: str) -> dict[str, Any]:
+    try:
+        return await asyncio.to_thread(notes.open_note, note_id)
+    except notes.NoteError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
 
 
 @app.get("/api/agent")
