@@ -121,8 +121,9 @@ def _called_regions(lines: list[str], regions: list[tuple[int, int]], wanted: se
                 continue
             end = _block_end(lines, index)
             shared = stems("\n".join(lines[index:end + 1])) & wanted
-            found.append((-len(shared) / (end - index + 30) ** 0.2, index, end))
-    return [(start, end) for _, start, end in sorted(found)[:4]]
+            if shared:
+                found.append((-len(shared) / (end - index + 30) ** 0.2, index, end))
+    return [(start, end) for _, start, end in sorted(found)[:2]]
 
 
 def _named_regions(lines: list[str], names: list[str]) -> tuple[list[tuple[int, int]], list[tuple[int, int]]]:
@@ -219,13 +220,10 @@ def choose_reads(task: str, required_paths: list[str] | None = None) -> list[Rea
         if whole:
             regions = [(0, len(lines) - 1)]
         else:
+            # Only what the question needs: more text makes the small model slower and less accurate.
             defined, mentioned = _named_regions(lines, names)
-            regions = [
-                *(_quoted_regions(lines, quotes) if is_doc else []),
-                *defined, *_called_regions(lines, defined, wanted), *mentioned,
-            ]
-            if defined or not regions:
-                regions += _likely_regions(lines, wanted, is_doc)
+            regions = [*(_quoted_regions(lines, quotes) if is_doc else []), *defined, *_called_regions(lines, defined, wanted)]
+            regions = regions or mentioned or _likely_regions(lines, wanted, is_doc)
             regions = regions or [(0, min(len(lines), _TOP) - 1)]
         chosen.append((path, lines, regions))
 
