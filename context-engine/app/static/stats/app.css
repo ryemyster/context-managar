@@ -172,3 +172,4 @@ code { font: 12.5px ui-monospace, SFMono-Regular, Menlo, monospace; }
 .loading main { opacity: 0.6; }
 main { transition: opacity 0.2s; }
 @media (prefers-reduced-motion: reduce) { main { transition: none; } }
+.grid + .filters { margin-top: 16px; }

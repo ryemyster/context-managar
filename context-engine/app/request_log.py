@@ -34,6 +34,7 @@ TOOL_BY_PATH = {
     "/scaffold": "scaffold_files",
     "/scan": "scan_directory",
     "/store-context-note": "store_context_note",
+    "/notes": "manage_notes",
     "/summarize": "summarize_file",
     "/vector-search": "vector_search",
 }

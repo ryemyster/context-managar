@@ -425,8 +425,50 @@ TOOLS = [
                 "enum": ["repo", "project", "session", "global"],
                 "description": "Durability scope for retrieval and caller intent.",
             },
+            "expires_in_days": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 3650,
+                "description": "Leave search after this many days. A session note does after 14 anyway.",
+            },
         },
         ["title", "content", "source", "repo", "scope"],
+        read_only=False,
+    ),
+    _schema(
+        "manage_notes",
+        (
+            "CURATED MEMORY UPKEEP TOOL. List, open, replace, archive or restore the "
+            "notes that store_context_note saved. Use replace when a decision or plan "
+            "changes, so that search returns only the current version: give note_id and "
+            "the fields that change. Use archive for a note that no longer holds. "
+            "Nothing is deleted: an old note leaves search, can still be opened, and "
+            "can be restored."
+        ),
+        {
+            "action": {"type": "string", "enum": ["list", "open", "replace", "archive", "restore"]},
+            "note_id": {
+                "type": "string",
+                "description": "For every action but list. Starts with context_note-.",
+            },
+            "repo": {"type": "string", "description": "list: only this owner/repo. replace: a new repo."},
+            "scope": {"type": "string", "enum": ["repo", "project", "session", "global"]},
+            "tag": {"type": "string", "description": "list: only notes with this tag."},
+            "state": {
+                "type": "string",
+                "enum": ["active", "replaced", "archived", "expired", "all"],
+                "default": "active",
+                "description": "list: which notes.",
+            },
+            "limit": {"type": "integer", "minimum": 1, "maximum": 500, "default": 50},
+            "title": {"type": "string", "description": "replace: new title."},
+            "content": {"type": "string", "description": "replace: new text."},
+            "source": {"type": "string", "description": "replace: new source."},
+            "tags": {"type": "array", "items": {"type": "string"}, "description": "replace: new tags."},
+            "expires_in_days": {"type": "integer", "minimum": 1, "maximum": 3650, "description": "replace: new end date."},
+            "reason": {"type": "string", "maxLength": 500, "description": "archive: why, in one sentence."},
+        },
+        ["action"],
         read_only=False,
     ),
     _schema(
@@ -743,6 +785,16 @@ def _summarize_payload(name: str, payload: dict[str, Any]) -> str:
             f"Stored context note '{payload.get('artifact_id', 'unknown')}' "
             f"for {payload.get('retrieval_hints', {}).get('filters', {}).get('repo', 'unknown repo')}."
         )
+    if name == "manage_notes":
+        if "note" in payload:
+            note = payload["note"]
+            facts = f"{note['id']} [{note['state']}] {note['title']} ({note['repo']}, {note['scope']})"
+            warnings = "".join(f"\nWarning: {text}" for text in payload.get("warnings") or [])
+            return f"{facts}{warnings}\n\n{_answer_excerpt(note.get('content'))}".strip()
+        shown = payload.get("notes") or []
+        rows = [f"- {note['id']} [{note['state']}] {note['title']} ({note['repo']}, {note['scope']}, {str(note['created_at'])[:10]})"
+                for note in shown]
+        return _answer_excerpt(f"{payload.get('total', len(shown))} notes, newest first.\n" + "\n".join(rows))
     if name == "close_runs":
         return "; ".join(f"{run['run_id']}: {run['result'].replace('_', ' ')}" for run in payload.get("closed") or [])
     if name == "draft_file":
@@ -988,6 +1040,7 @@ async def _dispatch_tool(name: str, arguments: dict[str, Any]) -> dict[str, Any]
         "dependency_analysis": "/dependencies",
         "vector_search": "/vector-search",
         "store_context_note": "/store-context-note",
+        "manage_notes": "/notes",
         "close_runs": "/agents/run/close",
         "route_analysis": "/routes",
         "draft_file": "/draft",

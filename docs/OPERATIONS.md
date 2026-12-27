@@ -98,6 +98,26 @@ indexed and checked.
 `metrics/keyword-index.sqlite3`, safe to delete: the next `/index` rebuilds it). Send
 `repo` to search one project. If Supabase is down, search by words still answers.
 
+### Restoring purged rows
+
+A purge saves what it deletes. To load it back, or only part of it:
+
+```bash
+bash scripts/restore-archive.sh ~/Library/Application\ Support/context-store/backups/FILE.jsonl.gz                     # count only
+bash scripts/restore-archive.sh ~/Library/Application\ Support/context-store/backups/FILE.jsonl.gz --match RUN_ID --apply
+```
+
+### Curated notes
+
+`manage_notes` (`POST /notes`) lists, opens, replaces, archives and restores the notes that
+`store_context_note` saved. The Notes tab shows them all.
+
+- **Replace** a note when a decision changes. Search then returns only the new version.
+- **Nothing is deleted.** The record under `artifacts/records/` is the original. A replaced,
+  archived or expired note leaves search and can be restored.
+- **Session notes** leave search after 14 days. Others stay unless `expires_in_days` is set.
+  Session notes saved before this rule have no end date.
+
 ### Database space
 
 The System tab shows how full the Supabase database is, how fast it grew over the last

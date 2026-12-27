@@ -15,7 +15,7 @@ import json
 import time
 from pathlib import Path
 
-from . import config, indexer, keyword_index, supabase_vector
+from . import config, indexer, keyword_index, notes, supabase_vector
 from .inference import inference
 from .logger import log
 from .repo_reader import rel_path, safe_resolve, walk_repo
@@ -116,6 +116,7 @@ async def run_forever() -> None:
     while True:
         try:
             if await supabase_vector.is_available():
+                await notes.expire()
                 await check_once()
         except Exception as exc:   # one bad round must not end the loop
             log.warning("auto index failed: %s", exc)

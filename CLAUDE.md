@@ -36,6 +36,7 @@ context-engine/
     auto_index.py      — re-indexes listed projects when their files change
     keyword_index.py   — local word search (SQLite FTS5) over the indexed chunks and notes
     hybrid_search.py   — merges search by meaning and by words for /vector-search and /context
+    notes.py           — list, open, replace, archive, restore and expire curated notes
     archive_policy.py  — which archive rows may be purged; everything else is kept
     model_usage.py     — token counts the model server reported for the last call
     static/stats/      — dashboard page, script and styles (no external assets)
@@ -47,6 +48,7 @@ supabase/migrations/   — SQL applied via db query --linked (not db push)
 scripts/               — shell wrappers for each endpoint
   install-mcp.sh       — install/restart the MCP launchd service
   install-stats.sh     — install/restart the stats dashboard launchd service
+  restore-archive.sh   — load rows saved by a purge back into the archive (counts unless --apply)
   purge-archive.sh     — clear throwaway rows from the Supabase archive (counts unless --apply)
 config/                — Claude Code and Codex MCP configuration examples
 docs/mcp-integration.md — MCP tools, installation, examples, and curl migration
