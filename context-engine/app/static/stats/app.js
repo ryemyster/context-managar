@@ -3,8 +3,10 @@
 // plain DOM and SVG. No outside code, so the page works under a strict CSP.
 
 const RANGES = [["24h", "24 hours"], ["7d", "7 days"], ["30d", "30 days"], ["90d", "90 days"], ["all", "All"]];
+const PERIOD_S = { "24h": 86400, "7d": 7 * 86400, "30d": 30 * 86400, "90d": 90 * 86400 };   // "all" has no start
 const TABS = [["overview", "Overview"], ["savings", "Savings"], ["requests", "Requests"], ["agent", "Agent"], ["notes", "Notes"], ["quality", "Quality"], ["speed", "Speed"], ["system", "System"]];
 const REFRESH_MS = 30000;
+const GIVE_UP_MS = 60000;   // a request that hangs, such as after the Mac slept, must not stop the page for good
 const DASH = "–";
 
 const TOOL_NAMES = {
@@ -307,6 +309,8 @@ function bars(id, rows, none) {
 // ── tabs ──────────────────────────────────────────────────────────────────────
 const recording = () => {
   const start = state.series.log_start;
+  // Recording started before this period, so an empty figure means there was nothing to count.
+  if (start && !state.series.summary.logged_questions && start < state.series.generated_at - (PERIOD_S[state.series.range] || Infinity)) return "No code questions in this period";
   return start ? `Recorded since ${date(start, true)}` : "Recording starts with the next request";
 };
 
@@ -681,7 +685,7 @@ function renderSystem() {
     const left = missing(room.days_left) ? "" : room.days_left > 730 ? " At this rate it lasts more than two years." : ` At this rate it is full in about ${plural(room.days_left, "day")}.`;
     fill("database-meter", status(level, `${bytes(room.used_bytes)} of ${bytes(room.limit_bytes)} used, ${percent(room.used_rate)}`),
       el("div", { class: "meter " + level, role: "meter", "aria-valuemin": 0, "aria-valuemax": 100, "aria-valuenow": Math.round(room.used_rate * 100), "aria-label": "Database space used" }, el("div", { width: Math.min(100, room.used_rate * 100) + "%" })),
-      el("div", { class: "sub", text: (missing(room.growth_bytes_per_day) ? "" : `Grew about ${bytes(room.growth_bytes_per_day)} a day over the last week.${left}${spare} `) + "Warns at 80%. The limit is SUPABASE_DB_LIMIT_MB." }));
+      el("div", { class: "sub", text: (missing(room.growth_bytes_per_day) ? "" : `Grows about ${bytes(room.growth_bytes_per_day)} on a typical day.${left}${spare} `) + "Warns at 80%. The limit is SUPABASE_DB_LIMIT_MB." }));
   } else fill("database-meter");
   const kinds = (room && room.throwaway) || [];
   $("purge-desc").textContent = "Throwaway rows can be cleared. Curated notes, issue audits, project files and runs an agent marked keep are always kept. Counted about once an hour.";
@@ -748,8 +752,11 @@ async function openNote(id) {
 }
 
 const RENDER = { overview: renderOverview, savings: renderSavings, requests: renderRequests, agent: renderAgent, notes: renderNotes, quality: renderQuality, speed: renderSpeed, system: renderSystem };
+const NEEDS = { requests: "requests", agent: "agent", notes: "notes" };   // the other tabs use overview and series only
 function render() {
-  if (!state.overview || !state.series) return;
+  const waiting = !state.overview || !state.series || (NEEDS[state.tab] && !state[NEEDS[state.tab]]);
+  $("waiting").hidden = !waiting;
+  if (waiting) return;
   const { health } = state.overview;
   const down = ["rest", "mcp", "rest_deep"].filter((t) => health[t] && !health[t].ok);
   fill("service-status", !health.rest ? status("neutral", "Not checked yet") : down.length ? status("critical", down.includes("rest") || down.includes("mcp") ? "A service is down" : "A dependency is failing") : status("good", "All services up"));
@@ -773,25 +780,36 @@ function selectTab(name, focus) {
 }
 
 async function get(path) {
-  const response = await fetch(path);
+  const response = await fetch(path, { signal: AbortSignal.timeout(GIVE_UP_MS) });
   if (!response.ok) throw new Error("the server answered " + response.status);
   return response.json();
 }
 async function load() {
-  if (state.loading) return;
-  state.loading = true;
+  // The page may have been asleep, with its timers stopped: a load that is too old no longer counts.
+  if (state.loading && Date.now() - state.loading < GIVE_UP_MS + 5000) return;
+  const started = state.loading = Date.now();
   $("app").classList.add("loading");
   const range = state.range;
-  try {
-    const query = "?range=" + encodeURIComponent(range);
-    [state.notes, state.agent, state.overview, state.series, state.requests] = await Promise.all([get("/api/notes"), get("/api/agent" + query), get("/api/overview"), get(`/api/series${query}&utc_offset_min=${-new Date().getTimezoneOffset()}`), get(`/api/requests${query}&limit=1000`)]);
-    render();
-  } catch (error) {
-    $("subtitle").textContent = `Could not load: ${error.message}`;
-  } finally {
-    state.loading = false;
-    $("app").classList.remove("loading");
-  }
+  const query = "?range=" + encodeURIComponent(range), failed = [];
+  if (!state.series) $("subtitle").textContent = "Loading…";
+  // Each part is drawn when it arrives, and one that fails leaves the others alone.
+  await Promise.all(Object.entries({
+    overview: "/api/overview", series: `/api/series${query}&utc_offset_min=${-new Date().getTimezoneOffset()}`,
+    requests: `/api/requests${query}&limit=1000`, agent: "/api/agent" + query, notes: "/api/notes",
+  }).map(async ([part, path]) => {
+    try {
+      const data = await get(path);
+      if (state.loading !== started) return;
+      state[part] = data;
+      render();
+    } catch (error) {
+      failed.push(`${part} (${error.name === "TimeoutError" ? "no answer" : error.message})`);
+    }
+  }));
+  if (state.loading !== started) return;   // a newer load has taken over
+  state.loading = 0;
+  $("app").classList.remove("loading");
+  if (failed.length) $("subtitle").textContent = `Could not load: ${failed.join(", ")}. Trying again every ${REFRESH_MS / 1000} seconds.`;
   if (range !== state.range) load();   // the period changed while this was loading
 }
 
@@ -841,3 +859,4 @@ window.addEventListener("resize", () => { clearTimeout(resizing); resizing = set
 selectTab(location.hash.slice(1));
 load();
 setInterval(load, REFRESH_MS);
+document.addEventListener("visibilitychange", () => { if (!document.hidden) load(); });   // browsers slow down hidden tabs
