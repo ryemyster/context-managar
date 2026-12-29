@@ -482,10 +482,13 @@ async def _store_note(note: dict) -> dict:
         response=response_payload,
         markdown=_context_note_markdown(note, artifact_id),
     )
-    vector_warnings = await supabase_vector.store_artifact_record(
-        artifacts["record"],
-        source_type="context_note",
-    )
+    warnings = await notes.finish(artifact_id)
+    if warnings:
+        warnings.append(
+            ("The new version is saved, and the old one stays in search until this is done. " if note.get("replaces")
+             else "The note is saved, but search by meaning can't find it yet. ")
+            + (f"The engine tries again every {config.AUTO_INDEX_MINUTES:g} minutes, so don't send it a second time."
+               if config.AUTO_INDEX_MINUTES > 0 else "Automatic retries are off (AUTO_INDEX_MINUTES=0)."))
     retrieval_hints = _context_note_retrieval_hints(note, artifacts["event_id"])
     try:
         await asyncio.to_thread(
@@ -497,7 +500,7 @@ async def _store_note(note: dict) -> dict:
         "artifact_path": artifacts["markdown"] or artifacts["record"],
         "record_path": artifacts["record"],
         "retrieval_hints": retrieval_hints,
-        "warnings": vector_warnings,
+        "warnings": warnings,
         "artifacts": artifacts,
     }
 
@@ -543,11 +546,6 @@ async def manage_notes(req: ManageNotesRequest):
         note = {**note, "expires_at": kept_end} if kept_end else notes.with_expiry(note)
         note.pop("expires_in_days", None)
         stored = await _store_note({**note, "replaces": req.note_id})
-        # The new one is in place first, so a failure here leaves both rather than none.
-        try:
-            await notes.mark_replaced(req.note_id, stored["artifact_id"])
-        except notes.NoteError as exc:
-            stored["warnings"] = [*stored["warnings"], f"the old note is still in search: {exc}"]
         return {"note": await asyncio.to_thread(notes.open_note, stored["artifact_id"]), "warnings": stored["warnings"]}
     except ValidationError as exc:
         raise HTTPException(status_code=422, detail=[error["msg"] for error in exc.errors()]) from exc

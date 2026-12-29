@@ -116,6 +116,7 @@ async def run_forever() -> None:
     while True:
         try:
             if await supabase_vector.is_available():
+                await notes.finish_all()
                 await notes.expire()
                 await check_once()
         except Exception as exc:   # one bad round must not end the loop
