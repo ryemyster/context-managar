@@ -5,11 +5,24 @@ All path operations go through safe_resolve().
 No writes. No follows outside REPO_ROOT.
 """
 
+import fnmatch
 import os
+import re
 from pathlib import Path
 from fastapi import HTTPException
 from . import config
 from .logger import log
+
+_SECRET = re.compile("|".join(fnmatch.translate(pattern) for pattern in config.NEVER_INDEX_FILES))
+
+
+def is_secret_name(name: str) -> bool:
+    """True for the name of a file that holds secrets (config.NEVER_INDEX_FILES).
+
+    Case is ignored: macOS opens .env under the name .ENV too.
+    """
+    name = name.casefold()
+    return bool(_SECRET.match(name)) and config.EXAMPLE_FILE_WORDS.isdisjoint(name.split("."))
 
 
 def normalize_repo_path(path: str) -> str:
@@ -62,9 +75,9 @@ def safe_resolve(rel_path: str) -> Path:
             status_code=400,
             detail=f"Path traversal rejected: {rel_path!r}"
         )
-    if p.name in config.NEVER_INDEX_FILES:
-        # Secret files (.env*) were only excluded from directory walks, so a
-        # direct read_file, /read or /summarize could still return them.
+    if is_secret_name(p.name) or is_secret_name(Path(normalized).name):
+        # Walks leave secret files out, but read_file, /read and /summarize name a file
+        # directly. Both names count: a link may point to a secret, or carry its name.
         raise HTTPException(
             status_code=403,
             detail=f"Secret file is not readable: {rel_path!r}"
@@ -90,8 +103,8 @@ def should_skip(path: Path) -> bool:
 
 
 def is_never_index(path: Path) -> bool:
-    """True if this file should never be indexed (env files etc)."""
-    return path.name in config.NEVER_INDEX_FILES
+    """True if this file holds secrets, by its own name or by that of the file it links to."""
+    return is_secret_name(path.name) or (path.is_symlink() and is_secret_name(path.resolve().name))
 
 
 def walk_repo(base: Path, extensions: set[str] | None = None) -> list[Path]:

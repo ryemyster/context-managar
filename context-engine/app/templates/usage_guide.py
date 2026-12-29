@@ -58,6 +58,8 @@ def get_usage_guide(
         "dashboard. Close only runs you made. Diff reviews are not saved to memory, so they need no closing.\n"
         "- **Path Contract**: Every repository path must be relative to `REPO_ROOT` and prefixed with `owner/repo` "
         "(e.g., `ryemyster/context-manager/context-engine/app`). Never pass bare paths (`.`, `/`, or `src`).\n"
+        "- **Secret Files**: `.env` files, private keys and credential files such as `credentials.json` are never listed, "
+        "searched or indexed, and reading one returns 403. Examples such as `.env.example` can be read.\n"
         "- **Required Evidence**: When a delegation must inspect specific source files, pass their exact paths in "
         "`required_paths`. A report is `verified` only after every required path was successfully read; inspect broader "
         "directories and symbols through the task text.\n"

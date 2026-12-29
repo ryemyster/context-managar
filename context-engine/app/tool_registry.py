@@ -33,7 +33,7 @@ from . import config, supabase_vector
 from .inference import inference
 from .logger import log
 from .repo_reader import read_file as _read_file
-from .repo_reader import rel_path, safe_resolve, walk_repo
+from .repo_reader import is_secret_name, rel_path, safe_resolve, walk_repo
 from .search_worker import find_in_repo, grep_pattern, list_definitions
 
 
@@ -84,7 +84,7 @@ def _same_name_in_repo(resolved: Path, limit: int = 5) -> list[str]:
     for root, dirnames, filenames in os.walk(repo):
         dirnames[:] = sorted(name for name in dirnames if name not in config.SKIP_DIRS)
         for name in (*dirnames, *sorted(filenames)):
-            if name == resolved.name and name not in config.NEVER_INDEX_FILES:
+            if name == resolved.name and not is_secret_name(name):
                 found.append(rel_path(Path(root) / name))
                 if len(found) >= limit:
                     return found
@@ -106,7 +106,7 @@ def _find_candidates(resolved: Path, is_file: bool = False) -> list[str]:
             candidates.extend(
                 rel_path(c)
                 for c in sorted(anchor.iterdir())
-                if c.name not in config.SKIP_DIRS and c.name not in config.NEVER_INDEX_FILES
+                if c.name not in config.SKIP_DIRS and not is_secret_name(c.name)
             )
         except PermissionError:
             pass

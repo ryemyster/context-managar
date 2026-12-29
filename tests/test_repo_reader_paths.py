@@ -91,7 +91,18 @@ def test_find_in_repo_ranks_files_matching_more_query_terms_first(monkeypatch, t
     }
 
 
-@pytest.mark.parametrize("name", [".env", ".env.local", ".env.production"])
+SECRET = [
+    ".env", ".env.local", ".env.production", ".env.production.local", ".env.prod", "prod.env", ".envrc",
+    ".ENV", ".Env.Local", "server.pem", "Server.KEY", "id_ed25519", "credentials.json", "secrets.yaml",
+    "client_secret_123.json", "service-account-prod.json", ".npmrc",
+]
+NOT_SECRET = [
+    ".env.example", ".env.local.example", ".env.template", "credentials.sample.json", "credentials.py", "credentials.md",
+    "credential-parity.json", "secrets.md", "secret-scan.ts", "next-env.d.ts", "environment.json", "keys.ts",
+]
+
+
+@pytest.mark.parametrize("name", SECRET)
 def test_safe_resolve_refuses_secret_files(monkeypatch, tmp_path, name):
     from app import config
 
@@ -103,11 +114,41 @@ def test_safe_resolve_refuses_secret_files(monkeypatch, tmp_path, name):
     assert excinfo.value.status_code == 403
 
 
-def test_safe_resolve_still_allows_env_example(monkeypatch, tmp_path):
+@pytest.mark.parametrize("name", NOT_SECRET)
+def test_safe_resolve_allows_examples_and_code_about_secrets(monkeypatch, tmp_path, name):
     from app import config
 
     monkeypatch.setattr(config, "REPO_ROOT", tmp_path)
-    assert repo_reader.safe_resolve("owner/repo/.env.example").name == ".env.example"
+    assert repo_reader.safe_resolve(f"owner/repo/{name}").name == name
+
+
+def test_a_link_does_not_get_around_the_secret_file_rule(monkeypatch, tmp_path):
+    from app import config
+
+    monkeypatch.setattr(config, "REPO_ROOT", tmp_path)
+    repo = tmp_path / "owner" / "repo"
+    repo.mkdir(parents=True)
+    (repo / ".env").write_text("KEY=x")
+    (repo / "values.txt").write_text("KEY=x")
+    (repo / "settings.json").symlink_to(repo / ".env")
+    (repo / ".env.local").symlink_to(repo / "values.txt")
+    (repo / "ok.json").write_text("{}")
+    for name in ("settings.json", ".env.local"):
+        with pytest.raises(HTTPException):
+            repo_reader.safe_resolve(f"owner/repo/{name}")
+    assert [item.name for item in repo_reader.walk_repo(repo)] == ["ok.json"]
+
+
+def test_walks_and_file_lists_leave_secret_files_out(monkeypatch, tmp_path):
+    from app import config, direct_answers
+
+    monkeypatch.setattr(config, "REPO_ROOT", tmp_path)
+    repo = tmp_path / "owner" / "repo"
+    repo.mkdir(parents=True)
+    for name in ("credentials.json", "secrets.yaml", "server.pem", ".env.prod", "credentials.py"):
+        (repo / name).write_text("x = 1")
+    assert [item.name for item in repo_reader.walk_repo(repo)] == ["credentials.py"]
+    assert direct_answers._file_paths(repo) == ["owner/repo/credentials.py"]
 
 
 def test_enclosing_definition_names_the_function_around_a_docstring_hit():

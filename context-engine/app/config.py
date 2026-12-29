@@ -175,10 +175,18 @@ SKIP_DIRS: set[str] = {
     "site-packages", "dist-packages", ".tox", ".nox", ".ruff_cache",
 }
 
-NEVER_INDEX_FILES: set[str] = {
-    ".env", ".env.local", ".env.production", ".env.development",
-    ".env.staging", ".env.test",
-}
+# Files that hold secrets: never listed, searched, indexed or read. Patterns for the lower-case
+# file name (repo_reader.is_secret_name). Precise on purpose: credentials.py is code.
+NEVER_INDEX_FILES: tuple[str, ...] = (
+    ".env", ".env.*", "*.env", ".envrc", ".dev.vars",
+    "*.pem", "*.key", "*.p12", "*.pfx", "*.jks", "*.keystore",
+    "id_rsa", "id_dsa", "id_ecdsa", "id_ed25519",
+    "credentials.json", "credentials.y*ml", "credentials.toml", "secrets.json", "secrets.y*ml", "secrets.toml",
+    "client_secret*.json", "service-account*.json", "service_account*.json", "application_default_credentials.json",
+    ".npmrc", ".netrc", ".pypirc", ".pgpass", ".git-credentials", ".htpasswd",
+)
+# Except a file that only shows the format, such as .env.example or credentials.sample.json.
+EXAMPLE_FILE_WORDS: frozenset[str] = frozenset({"example", "sample", "template"})
 
 CODE_EXTENSIONS: set[str] = {
     ".ts", ".tsx", ".js", ".jsx",
