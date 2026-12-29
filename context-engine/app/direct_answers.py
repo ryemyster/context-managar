@@ -24,7 +24,7 @@ from pathlib import Path
 from fastapi import HTTPException
 
 from . import config
-from .repo_reader import read_file, rel_path, safe_resolve, walk_repo
+from .repo_reader import is_secret_name, read_file, rel_path, safe_resolve, walk_repo
 from .search_worker import list_definitions
 
 
@@ -178,7 +178,7 @@ def _file_paths(base: Path) -> list[str]:
     found = []
     for root, dirnames, filenames in os.walk(base):
         dirnames[:] = [name for name in dirnames if name not in config.SKIP_DIRS]
-        found.extend(rel_path(Path(root) / name) for name in filenames if name not in config.NEVER_INDEX_FILES)
+        found.extend(rel_path(Path(root) / name) for name in filenames if not is_secret_name(name))
     return sorted(found)
 
 

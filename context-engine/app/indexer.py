@@ -20,7 +20,7 @@ from pathlib import Path
 
 from . import config, keyword_index, supabase_vector
 from .logger import log
-from .repo_reader import read_file, rel_path, safe_resolve, walk_repo
+from .repo_reader import is_secret_name, read_file, rel_path, safe_resolve, walk_repo
 from .utils import chunk_text
 
 MAX_DB_SHARE = 0.8              # the dashboard starts warning here too
@@ -45,7 +45,7 @@ class Plan:
     unreadable: list[str] = field(default_factory=list)
     cut_short: list[str] = field(default_factory=list)            # larger than MAX_FILE_BYTES
     data_files: list[str] = field(default_factory=list)           # JSON longer than MAX_JSON_CHARS
-    gone: dict[str, list[str]] = field(default_factory=dict)      # deleted or data file -> its row ids
+    gone: dict[str, list[str]] = field(default_factory=dict)      # deleted, data or secret file -> its row ids
     bad_paths: list[str] = field(default_factory=list)
     contents: dict[str, dict[str, list[str]]] = field(default_factory=dict)   # requested folder -> file -> chunks
 
@@ -119,7 +119,7 @@ async def make_plan(paths: list[str], force: bool) -> Plan | None:
         data_files = set(plan.data_files)
         plan.gone.update({
             path: list(rows.values()) for path, rows in stored.items()
-            if path in data_files or (path not in files and _is_gone(path))
+            if path in data_files or is_secret_name(Path(path).name) or (path not in files and _is_gone(path))
         })
     return plan
 

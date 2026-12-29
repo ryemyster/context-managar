@@ -113,6 +113,9 @@ bash scripts/restore-archive.sh ~/Library/Application\ Support/context-store/bac
 `store_context_note` saved. The Notes tab shows them all.
 
 - **Replace** a note when a decision changes. Search then returns only the new version.
+- **A note that could not be stored is tried again** at every check for changed projects
+  (`AUTO_INDEX_MINUTES`), for example after the embedding model was down. Until then it shows
+  `in_search: false`, and the version it replaces stays in search.
 - **Nothing is deleted.** The record under `artifacts/records/` is the original. A replaced,
   archived or expired note leaves search and can be restored.
 - **Session notes** leave search after 14 days. Others stay unless `expires_in_days` is set.

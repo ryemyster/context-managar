@@ -783,9 +783,10 @@ def _summarize_payload(name: str, payload: dict[str, Any]) -> str:
         middleware = len(payload.get("middleware") or [])
         return f"Route analysis found {routes} routes, {api} API routes, and {middleware} middleware files."
     if name == "store_context_note":
+        warnings = "".join(f"\nWarning: {text}" for text in payload.get("warnings") or [])
         return (
             f"Stored context note '{payload.get('artifact_id', 'unknown')}' "
-            f"for {payload.get('retrieval_hints', {}).get('filters', {}).get('repo', 'unknown repo')}."
+            f"for {payload.get('retrieval_hints', {}).get('filters', {}).get('repo', 'unknown repo')}.{warnings}"
         )
     if name == "manage_notes":
         if "note" in payload:

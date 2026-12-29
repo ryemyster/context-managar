@@ -356,7 +356,8 @@ curl -s -X POST http://localhost:8088/context \
 ## Hard rules
 
 - Never bypass `safe_resolve()` in `repo_reader.py` — it's the path traversal guard,
-  and it refuses `NEVER_INDEX_FILES` (`.env*`) so secrets cannot be read by name
+  and it refuses `NEVER_INDEX_FILES` (`.env*`, private keys, credential files) so secrets
+  cannot be read by name. Test a file name with `is_secret_name()`, never against the list itself
 - Never write to the repo — the engine is read-only on `REPO_ROOT`
 - `config.py` is the single source of truth for all env vars — never `os.getenv()` outside it
 - Always update `/setup` when adding or changing an endpoint — it's the agent contract

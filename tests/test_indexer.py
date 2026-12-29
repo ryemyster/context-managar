@@ -224,3 +224,13 @@ async def test_large_json_is_left_out_and_its_old_rows_are_archived(db):
     assert "owner/my_app/package.json" in db.paths()
     assert "owner/my_app/observed.json" not in db.paths()
     assert db.paths("archive") == {"owner/my_app/observed.json"}
+
+
+@pytest.mark.asyncio
+async def test_secret_files_are_left_out_and_their_old_rows_leave_search(db):
+    await indexer.run(["owner/my_app"])
+    (db.project / "credentials.json").write_text('{"key": "x"}')
+    db.add("code", "owner/my_app/credentials.json", '{"key": "x"}')   # stored before this rule existed
+    result = await indexer.run(["owner/my_app"])
+    assert (result["files"], result["removed_files"]) == (130, ["owner/my_app/credentials.json"])
+    assert "owner/my_app/credentials.json" not in db.paths() and len(db.paths()) == 130

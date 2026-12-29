@@ -24,7 +24,7 @@ class Store:
     """The search table, by path."""
 
     def __init__(self, monkeypatch):
-        self.rows, self.archive, self.up = {}, {}, True
+        self.rows, self.archive, self.up, self.embeds, self.retires = {}, {}, True, True, True
         for name in ("stored_rows", "retire_rows", "store_artifact_record", "is_available"):
             monkeypatch.setattr(notes.supabase_vector, name, getattr(self, name))
 
@@ -35,6 +35,8 @@ class Store:
         return ({path: {"hash": path}} if path in self.rows else {}) if self.up else None
 
     async def retire_rows(self, ids):
+        if not self.retires:
+            return False
         for path in ids:
             self.archive[path] = self.rows.pop(path)
         return True
@@ -42,6 +44,8 @@ class Store:
     async def store_artifact_record(self, record, *, source_type):
         if not self.up:
             return []   # what the real one does when the store is not available
+        if not self.embeds:
+            return ["vector upsert failed"]
         self.rows[f"{source_type}://context_note/{os.path.basename(record)[:-5]}"] = open(record).read()
         return []
 
@@ -85,6 +89,48 @@ async def test_replacing_a_note_leaves_only_the_new_version_in_search(store):
     assert set(store.rows) == {notes.search_path(new["id"])} and set(store.archive) == {notes.search_path(old)}
     before = notes.open_note(old)
     assert (before["state"], before["replaced_by"], before["content"]) == ("replaced", new["id"], NOTE["content"])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fault", ["up", "embeds", "retires"])
+async def test_the_old_note_stays_in_search_until_the_new_one_is_there(store, fault):
+    old = await save()
+    setattr(store, fault, False)
+    reply = (await call("/notes", action="replace", note_id=old, content="Keep vectors at half precision.")).json()
+    new = reply["note"]["id"]
+    assert reply["warnings"] and reply["note"]["in_search"] is False
+    assert notes.search_path(old) in store.rows and notes.open_note(old)["state"] == "active"
+    assert await notes.finish_all() == []   # still broken: nothing is lost by trying
+
+    setattr(store, fault, True)
+    assert await notes.finish_all() == [new]
+    assert set(store.rows) == {notes.search_path(new)} and searchable("vectors precision") == [new]
+    assert notes.open_note(old)["replaced_by"] == new and notes.open_note(new)["in_search"] is True
+    assert await notes.finish_all() == []   # done once
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fault", ["up", "embeds"])
+async def test_a_new_note_that_could_not_be_stored_is_tried_again(store, fault):
+    setattr(store, fault, False)
+    reply = (await call("/store-context-note", **NOTE)).json()
+    note = reply["artifact_id"]
+    assert reply["warnings"] and store.rows == {}
+    assert reply["warnings"][0] in mcp_server._summarize_payload("store_context_note", reply)
+    assert (await call("/notes", action="replace", note_id=note, content="x")).status_code == 409
+    setattr(store, fault, True)
+    assert await notes.finish_all() == [note] and notes.search_path(note) in store.rows
+
+
+@pytest.mark.asyncio
+async def test_an_archived_note_is_not_put_back_by_a_retry(store):
+    old = await save()
+    store.embeds = False
+    new = (await call("/notes", action="replace", note_id=old, content="x")).json()["note"]["id"]
+    await call("/notes", action="archive", note_id=new)
+    store.embeds = True
+    assert await notes.finish_all() == []
+    assert set(store.rows) == {notes.search_path(old)} and notes.open_note(old)["state"] == "active"
 
 
 @pytest.mark.asyncio

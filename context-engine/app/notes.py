@@ -4,6 +4,9 @@ notes.py — list, open, replace, archive, restore and expire curated notes.
 A note's JSON record on disk is the original; the rows in the search table and the
 word index are copies made from it. A note that is no longer current keeps its
 record, so its text can always be opened or put back. Only its copies leave search.
+
+Saving or replacing a note can stop halfway, for example while the embedding model is
+down. The record then says "unfinished", and finish_all() completes it later.
 """
 
 from __future__ import annotations
@@ -67,6 +70,7 @@ def _view(record: dict[str, Any], full: bool = False) -> dict[str, Any]:
         "created_at": record.get("timestamp"),
         "expires_at": note.get("expires_at"),
         "state": life.get("state", "active"),
+        "in_search": life.get("state", "active") == "active" and not record.get("unfinished"),
         "changed_at": life.get("at"),
         "reason": life.get("reason", ""),
         "replaces": note.get("replaces"),
@@ -136,11 +140,50 @@ async def archive(note_id: str, reason: str = "") -> dict[str, Any]:
         return _view(record)
 
 
-async def mark_replaced(note_id: str, new_id: str) -> dict[str, Any]:
+async def finish(note_id: str) -> list[str]:
+    """Put a saved note in search, then retire the note it replaces. Returns what went wrong.
+
+    In that order, and only when all of the new note is there: a failure leaves both
+    versions in search rather than none.
+    """
     async with _lock:
         record = _load(note_id)
-        await _leave_search(record, "replaced", replaced_by=new_id)
-        return _view(record)
+        if _view(record)["state"] != "active":
+            return []
+        record["unfinished"] = True
+        await asyncio.to_thread(_save, record)
+        problems = await supabase_vector.store_artifact_record(
+            str(_records() / f"{note_id}.json"), source_type="context_note")
+        if not problems and not await supabase_vector.is_available():
+            problems = ["the search table is not available"]
+        if problems:
+            return problems
+        old_id = record["request"].get("replaces")
+        if old_id and (_records() / f"{old_id}.json").exists():
+            try:
+                old = _load(old_id)
+                if _view(old)["state"] == "active":
+                    await _leave_search(old, "replaced", replaced_by=note_id)
+            except NoteError as exc:
+                return [f"the old note is still in search: {exc}"]
+        del record["unfinished"]
+        await asyncio.to_thread(_save, record)
+        return []
+
+
+async def finish_all() -> list[str]:
+    """Try the unfinished notes again. Returns the ids of those that are done now."""
+    done = []
+    for record in await asyncio.to_thread(_all):
+        if not record.get("unfinished") or _view(record)["state"] != "active":
+            continue
+        if problems := await finish(record["event_id"]):
+            log.warning("note %s is still unfinished: %s", record["event_id"], "; ".join(problems))
+        else:
+            done.append(record["event_id"])
+    if done:
+        log.info("notes finished: %d", len(done))
+    return done
 
 
 def check_replaceable(note_id: str) -> dict[str, Any]:
@@ -148,6 +191,8 @@ def check_replaceable(note_id: str) -> dict[str, Any]:
     record = _load(note_id)
     if (state := _view(record)["state"]) != "active":
         raise NoteError(f"note {note_id} is {state}; restore it first, or replace the current one")
+    if record.get("unfinished"):
+        raise NoteError(f"note {note_id} is saved but not in search yet, so it can't be replaced; try again later")
     return dict(record["request"])
 
 
