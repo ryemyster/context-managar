@@ -2,6 +2,7 @@ import json
 import os
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -187,8 +188,9 @@ def test_another_large_model_in_memory_is_reported(store):
     assert "Another model is using this Mac's memory" in titles(8_400_000_000)
 
 
-def test_event_log_is_parsed_incrementally(store):
+def test_event_log_is_parsed_incrementally(store, monkeypatch):
     root, _ = store
+    monkeypatch.setattr("app.stats_collector.REFRESH_TTL_S", 0)
     now = time.time()
     index = ArtifactIndex(root)
     _write_event(root, "e1", "context", "complete", now)
@@ -335,6 +337,50 @@ def test_model_step_names_match_the_ones_recorded():
         assert f'request_log.set_step("{name}")' in source
 
 
+def _database_history(sink, now, sizes_mb):
+    """One check a day before today, oldest first."""
+    for days, size in zip(range(len(sizes_mb), 0, -1), sizes_mb):
+        sink._put("health", (now - days * 86400, "rest_deep", 1, 1.0, json.dumps({"database": {
+            "database_bytes": size * 1024 * 1024, "code": {"rows": 1}, "archive": {"rows": 1}}})))
+
+
+@pytest.mark.parametrize("before, growth_mb", [
+    ([170, 175, 283, 285, 287, 289], 2),     # one day a large project was indexed
+    ([318, 170, 172, 174, 176, 178], 2),     # one day a purge gave space back
+    ([290, 290, 290, 290, 290, 290], 0),
+    ([170, 175, 283], None),                 # too few days to say anything
+])
+def test_one_unusual_day_does_not_change_the_forecast(store, monkeypatch, before, growth_mb):
+    root, db = store
+    monkeypatch.setattr(config, "SUPABASE_DB_LIMIT_MB", 500)
+    mb = 1024 * 1024
+    sink = MetricsSink()
+    sink.enable(True)
+    now = time.time()
+    _database_history(sink, now, before)
+    sink._put("health", (now - 5, "rest_deep", 1, 1.0, json.dumps({"database": {
+        "database_bytes": (before[-1] + (growth_mb or 0)) * mb, "code": {"rows": 1}, "archive": {"rows": 1}}})))
+    sink.flush()
+    data = StatsCollector(db_path=db, output_dir=root).series("24h", now=now)
+    assert data["database"]["growth_bytes_per_day"] == (None if growth_mb is None else growth_mb * mb)
+    assert not any("fills up" in item["title"] for item in data["attention"])
+
+
+def test_views_asked_for_together_read_the_files_once(store, monkeypatch):
+    root, db = store
+    now = time.time()
+    for n in range(20):
+        _write_record(root, f"agents-run-{n}", "agents/run", now, {"task": "q"}, {})
+    collector = StatsCollector(db_path=db, output_dir=root)
+    reads = []
+    original = ArtifactIndex._summarize_record
+    monkeypatch.setattr(ArtifactIndex, "_summarize_record", staticmethod(lambda record, path: (reads.append(path), original(record, path))[1]))
+    with ThreadPoolExecutor(4) as pool:
+        for job in [pool.submit(collector.overview), pool.submit(collector.series, "24h"), pool.submit(collector.agent_view, "24h")]:
+            job.result()
+    assert len(reads) == 20
+
+
 @pytest.mark.parametrize("used_mb, title", [(318, None), (410, "The database is 82% full"), (490, "The database is 98% full")])
 def test_database_space_growth_and_warning(store, monkeypatch, used_mb, title):
     root, db = store
@@ -343,6 +389,7 @@ def test_database_space_growth_and_warning(store, monkeypatch, used_mb, title):
     sink = MetricsSink()
     sink.enable(True)
     now = time.time()
+    _database_history(sink, now, [used_mb - days for days in range(6, 0, -1)])   # 1 MB a day
     sink._put("health", (now - 5, "rest_deep", 1, 1.0, json.dumps({"database": {
         "database_bytes": used_mb * mb,
         "code": {"table": "c", "rows": 100, "data_bytes": 5 * mb, "index_bytes": 5 * mb, "rows_last_7_days": 0},
@@ -356,7 +403,7 @@ def test_database_space_growth_and_warning(store, monkeypatch, used_mb, title):
     assert space["days_left"] == 500 - used_mb
     assert space["throwaway"] == [{"kind": "Agent runs", "rows": 600, "older": {"30": 500, "90": 100}, "bytes": 60 * mb}]
     assert (space["throwaway_old_rows"], space["throwaway_old_bytes"], space["kept_rows"]) == (500, 50 * mb, 400)
-    assert data["database_sizes"][0]["bytes"] == used_mb * mb
+    assert data["database_sizes"][-1]["bytes"] == used_mb * mb
     titles = [item["title"] for item in data["attention"]]
     assert (title in titles) if title else titles == []
 
@@ -383,6 +430,7 @@ def test_space_left_by_a_purge_is_not_counted_as_growth(store, monkeypatch):
     sink.enable(True)
     now = time.time()
     # 100 rows of 1 MB were left after deleting 100 more; the table is still 200 MB.
+    _database_history(sink, now, [300 - 10 * days for days in range(6, 0, -1)])
     sink._put("health", (now - 5, "rest_deep", 1, 1.0, json.dumps({"database": {
         "database_bytes": 300 * mb,
         "code": {"table": "c", "rows": 100, "data_bytes": 60 * mb, "index_bytes": 40 * mb, "rows_last_7_days": 0},

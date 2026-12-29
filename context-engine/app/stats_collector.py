@@ -20,6 +20,8 @@ import json
 import re
 import shutil
 import sqlite3
+import statistics
+import threading
 import time
 from collections import Counter, defaultdict
 from datetime import datetime, timezone
@@ -44,6 +46,9 @@ RANGES_S: dict[str, float | None] = {
 OUTCOMES = ("verified", "completed", "rejected", "incomplete", "failed")
 CHARS_PER_TOKEN = 4   # rough average for English and code; used only for the savings estimate
 COLD_LOAD_MS = 1000
+REFRESH_TTL_S = 5        # views asked for together share one look at the files
+SIZE_TTL_S = 300         # how long the total size of the saved files is reused
+GROWTH_DAYS, GROWTH_MIN_DAYS = 14, 5   # days looked at for a growth forecast, and the fewest that allow one
 OTHER_MODELS_WARN_BYTES = 2_000_000_000   # a second model this large rarely fits beside ours
 DB_WARN_AT, DB_CRITICAL_AT, DB_WARN_DAYS = 0.8, 0.95, 30
 AGENT_TOOL = "investigate_codebase"
@@ -232,14 +237,31 @@ class ArtifactIndex:
         self.first_seen: dict[str, dict[str, Any]] = {}
         self.last_seen: dict[str, dict[str, Any]] = {}
         self._records: dict[str, tuple[float, dict[str, Any]]] = {}
+        self._lock = threading.Lock()
+        self._refreshed = 0.0
+        self._size: tuple[float, int] = (0.0, 0)
 
     @property
     def root(self) -> Path:
         return self.output_dir or config.OUTPUT_DIR
 
     def refresh(self) -> None:
-        self._refresh_events()
-        self._refresh_records()
+        """Read what changed. The page asks for several views at once; they share one pass."""
+        with self._lock:
+            if self._refreshed and time.monotonic() - self._refreshed < REFRESH_TTL_S:
+                return
+            self._refresh_events()
+            self._refresh_records()
+            self._refreshed = time.monotonic()
+
+    def total_bytes(self) -> int:
+        """Size of everything saved. Looking at thousands of files is slow when memory is short."""
+        with self._lock:
+            measured, size = self._size
+            if not measured or time.monotonic() - measured >= SIZE_TTL_S:
+                size = _dir_bytes(self.root)
+                self._size = (time.monotonic(), size)
+            return size
 
     def _refresh_events(self) -> None:
         log_path = self.root / "events.jsonl"
@@ -318,7 +340,7 @@ class ArtifactIndex:
         }
 
     def records(self) -> list[dict[str, Any]]:
-        return [summary for _, summary in self._records.values()]
+        return [summary for _, summary in list(self._records.values())]
 
 
 # ── collector ─────────────────────────────────────────────────────────────────
@@ -752,7 +774,7 @@ class StatsCollector:
             return None
         used = stats.get("database_bytes")
         limit = config.SUPABASE_DB_LIMIT_MB * 1024 * 1024
-        growth = None
+        growth = self._daily_growth()
         purge: list[dict[str, Any]] = []
         kept = None
         # Deleting rows leaves their space inside the table for new ones. A table that was
@@ -766,8 +788,6 @@ class StatsCollector:
         for table, size in sizes:
             if not size:
                 continue
-            if table.get("rows_last_7_days") is not None:
-                growth = (growth or 0) + per_row * table["rows_last_7_days"] / 7
             if table.get("throwaway"):
                 purge = [{**entry, "bytes": round(per_row * entry["rows"])} for entry in table["throwaway"]]
                 kept = table["rows"] - sum(entry["rows"] for entry in purge)
@@ -785,6 +805,19 @@ class StatsCollector:
             "throwaway_old_bytes": old_bytes if purge else None,
             "kept_rows": kept,
         }
+
+    def _daily_growth(self) -> float | None:
+        """What the database gains on a typical day, or None until there are enough days to tell.
+
+        The middle value of the daily changes: indexing a large project once, or a purge,
+        moves one day a lot and says nothing about the days to come.
+        """
+        checked = self._query("SELECT MAX(ts) AS ts FROM health_checks WHERE target = 'rest_deep'")
+        if not checked or checked[0]["ts"] is None:
+            return None
+        sizes = [row["bytes"] for row in self.database_sizes(checked[0]["ts"] - GROWTH_DAYS * 86400, 86400)]
+        changes = [after - before for before, after in zip(sizes, sizes[1:])]
+        return max(0.0, statistics.median(changes)) if len(changes) >= GROWTH_MIN_DAYS else None
 
     def database_sizes(self, start: float | None, size_s: int, offset_s: int = 0) -> list[dict[str, Any]]:
         """Last known size of the whole database in each period."""
@@ -810,7 +843,7 @@ class StatsCollector:
 
     def stuck_runs(self, now: float) -> list[dict[str, Any]]:
         stuck = []
-        for event_id, last in self.index.last_seen.items():
+        for event_id, last in list(self.index.last_seen.items()):
             if last["status"] == "running" and STUCK_RUN_AFTER_S < now - last["ts"] < STUCK_RUN_FORGET_S:
                 stuck.append({"event_id": event_id, "tool": last["tool"], "started_at": last["ts"]})
         return sorted(stuck, key=lambda row: row["started_at"], reverse=True)
@@ -818,7 +851,7 @@ class StatsCollector:
     def storage(self, now: float) -> dict[str, Any]:
         root = self.index.root
         summary = artifact_summary(root)
-        total_bytes = _dir_bytes(root)
+        total_bytes = self.index.total_bytes()
         growth: Counter = Counter()
         cutoff = now - 30 * 86400
         for record in self.index.records():
@@ -965,9 +998,9 @@ class StatsCollector:
                 "Purge old agent runs or raise the plan limit.", "system")
         elif (database.get("days_left") or DB_WARN_DAYS) < DB_WARN_DAYS:
             add("warning", f"The database fills up in about {database['days_left']} days",
-                "At the rate of the last week.", "system")
+                "At the rate of a typical day in the last two weeks.", "system")
         limit = config.ARTIFACTS_MAX_MB * 1024 * 1024
-        used = _dir_bytes(self.index.root)
+        used = self.index.total_bytes()
         if limit and used > 1.1 * limit:
             add("warning", "Saved results are over their size limit",
                 f"{used / 1048576:.0f} MB of {config.ARTIFACTS_MAX_MB} MB.", "system")
